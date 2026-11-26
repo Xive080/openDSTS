@@ -63,3 +63,13 @@ flatpak run --user --filesystem=/home/deck/DSTS-engine org.blender.Blender -b -P
 
 ### Compatibilidad con el cargador y el render (verificado)
 `gltf_info` carga los 5 GLB sin cambios en `crates/gltf` (normales, tangentes, UV0, 2 texturas por material). Limitaciones restantes: sin `KHR_texture_transform` (por eso las UV se escriben ya en metros), metal/rugosidad solo como constantes (se podría empaquetar una textura ORM), sin oclusión ni vértice-color en el render, un único UV set. Con `render_gltf` conviene `--no-fog --no-bloom` para ver los colores reales del modelo.
+
+## Mapa completo replicando una foto (tools/blender/make_map.py + photo_ref.py)
+```
+flatpak run --user --filesystem=/home/deck/DSTS-engine --filesystem=/home/deck/DSTS-textures --filesystem=/home/deck/.claude/uploads \
+  org.blender.Blender -b -P /home/deck/DSTS-engine/tools/blender/make_map.py -- [ref=foto.webp out=carpeta dmap=ruta ppm=48 only=terrain|props|forest|dmap]
+```
+- Genera `claro_terreno.glb` (suelo horneado, agua, pared de roca, rocas d07cliff, `COL_terreno`/`COL_pared`), `claro_casas.glb` (casas, bano, jardineras, `COL_*`) y `claro_bosque.glb` (arboles del juego con LOD + `COL_troncos`) en `/home/deck/DSTS-textures/maps/` (FUERA del repo: llevan texturas del juego y de la foto) y escribe `crates/world/examples/maps/claro_completo.dmap` (referencias relativas; si los GLB estan en otra carpeta, edita la ruta o usa `out=`).
+- Calibracion de camara (photo_ref.py): pitch 35 (relacion de ejes de los discos/tapa), fov 35, dist 18 (escala supuesta: 55 px/m; la escala real es indeterminada con una sola foto). Capturas Norte: `render_map ... --size 751x625 --cam 0,35,18,35,0,0,-18.8`; Sur: `--cam 0,35,18,35,0,0,0`.
+- Las mascaras de color de la foto (agua, plaza, tierra, arboles) se rectifican al suelo; plaza y huerto se hornean con los pixeles de la foto; las casas salen de esquinas medidas a mano (`MEASURE`); los arboles son discos sobre la mascara de arboles.
+- Superposicion: se genero con un script de Blender (mezcla 50 % + bordes) en `/home/deck/.claude/jobs/05277c64/tmp/render/claro_completo_superposicion_{N,S}.png`.

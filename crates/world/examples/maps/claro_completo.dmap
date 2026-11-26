@@ -1,0 +1,43 @@
+dmap 1
+name claro_completo
+# Generado por tools/blender/make_map.py (ver docs/BLENDER.md). Los GLB contienen texturas del juego y de la foto de referencia:
+# viven FUERA del repo en ../../../../../DSTS-textures/maps (relativa a este .dmap); regenerar: make_map.py out=<carpeta> y ajustar la ruta.
+# Camaras de la foto (render_map --size 751x625): NORTE  --cam 0,35,18,35,0,0,-18.8   SUR  --cam 0,35,18,35,0,0,0
+camera 0 35 18 35 0 0 -18.8
+sky 0.45 0.62 0.85
+fog 0.62 0.74 0.84 60 220 0.0015
+sun 0.45 0.85 0.35 1.0
+ambient 0.62 0.70 0.78 0.34 0.32 0.26
+
+entity terreno model ../../../../../DSTS-textures/maps/claro_terreno.glb
+  pos 0 0 0
+  prop collide col
+
+entity casas model ../../../../../DSTS-textures/maps/claro_casas.glb
+  pos 0 0 0
+  prop collide col
+
+entity bosque model ../../../../../DSTS-textures/maps/claro_bosque.glb
+  pos 0 0 0
+  prop collide col
+
+entity inicio spawn
+  pos 0 0.05 -8
+
+entity luz_casas light point
+  pos -2 2.6 -16
+  color 1 0.8 0.55
+  intensity 8
+  radius 9
+
+entity luz_estanque light point
+  pos 7 0.8 -22
+  color 0.35 0.75 0.7
+  intensity 7
+  radius 9
+
+entity luz_plaza light point
+  pos 0 2.5 0
+  color 0.8 0.85 1.0
+  intensity 10
+  radius 12
