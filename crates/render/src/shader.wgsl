@@ -50,7 +50,7 @@ struct Globals {
 };
 struct Material {
     color: vec4<f32>,
-    // x: umbral de alpha-test (0 = desactivado), y: modo terreno, z: sin iluminación (cielo)
+    // x: umbral de alpha-test (0 = desactivado), y: modo terreno, z: sin iluminación (cielo), w: material glTF
     params: vec4<f32>,
     // x: especular, y: reflexión de entorno, z: intensidad emisiva
     pbr: vec4<f32>,
@@ -58,6 +58,8 @@ struct Material {
     emissive: vec4<f32>,
     // x: hay normal, y: hay _RM, z: hay entorno, w: hay emisivo
     has: vec4<f32>,
+    // solo glTF (params.w = 1): x rugosidad, y metal (factores), z escala del mapa de normales
+    mr: vec4<f32>,
 };
 struct Palette { rows: array<vec4<f32>, 768>, };
 
@@ -235,6 +237,7 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
         if (mat.has.x > 0.5) {
             var ts = textureSample(ntex, samp, f.uv).xyz * 2.0 - 1.0;
             ts.y = ts.y * NORMAL_Y;
+            if (mat.params.w > 0.5) { ts = vec3<f32>(ts.xy * mat.mr.z, ts.z); }
             ts.z = max(ts.z, 0.05);
             var tv = f.tangent.xyz;
             var bv: vec3<f32>;
@@ -262,8 +265,14 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
         }
         if (mat.has.y > 0.5) {
             let rm = textureSample(rmtex, samp, f.uv);
-            rough = rm.r;
-            metal = rm.g;
+            if (mat.params.w > 0.5) {
+                // glTF metallicRoughness: G = rugosidad, B = metal (x factores)
+                rough = rm.g * mat.mr.x;
+                metal = rm.b * mat.mr.y;
+            } else {
+                rough = rm.r;
+                metal = rm.g;
+            }
         }
         if (mat.has.w > 0.5) {
             emissive = textureSample(emtex, samp, f.uv).rgb * mat.emissive.rgb * mat.pbr.z;

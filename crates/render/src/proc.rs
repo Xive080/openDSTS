@@ -178,6 +178,20 @@ pub fn triangles_to_strip(tris: &[[u32; 3]], nverts: usize) -> Result<Vec<u16>, 
     Ok(out)
 }
 
+/// Tira con reinicio 0xFFFF -> lista de triángulos (alterna el sentido en cada triángulo; descarta degenerados).
+pub fn strip_to_tris(strip: &[u16]) -> Vec<[u32; 3]> {
+    let mut out = Vec::new();
+    for run in strip.split(|&i| i == 0xFFFF) {
+        for (k, w) in run.windows(3).enumerate() {
+            let t = if k % 2 == 0 { [w[0], w[1], w[2]] } else { [w[1], w[0], w[2]] };
+            if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+                out.push(t.map(u32::from));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +213,14 @@ mod tests {
         let s = triangles_to_strip(&[[0, 1, 2], [2, 1, 3]], 4).unwrap();
         assert_eq!(s, vec![0, 1, 2, 0xFFFF, 2, 1, 3, 0xFFFF]);
         assert!(triangles_to_strip(&[], 70000).is_err());
+    }
+
+    #[test]
+    fn strip_a_triangulos() {
+        assert_eq!(strip_to_tris(&[0, 1, 2, 3, 0xFFFF, 4, 5, 6]), vec![[0, 1, 2], [2, 1, 3], [4, 5, 6]]);
+        assert_eq!(strip_to_tris(&[0, 1, 1, 2]), vec![] as Vec<[u32; 3]>);
+        let t = triangles_to_strip(&[[0, 1, 2], [2, 1, 3]], 4).unwrap();
+        assert_eq!(strip_to_tris(&t), vec![[0, 1, 2], [2, 1, 3]]);
     }
 
     #[test]

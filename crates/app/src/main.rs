@@ -1,0 +1,377 @@
+//! Uso: app <mapa.dmap> [--headless | --window] [--screenshot out.png] [--frames N] [--script "w@0-2;space@2.5-2.6"] [--size AxB] [--gamedata dir]
+//!   Sin --screenshot ni --headless abre una ventana (WASD mover, ratón cámara, Espacio salto, Esc salir,
+//!   F1 sombras, F2 niebla, F3 cámara libre: WASD vuela, Espacio sube, Shift baja).
+//!   --headless: sin ventana; simula N fotogramas (60 Hz, por defecto 300), imprime la posición cada medio segundo
+//!   y los triggers, y guarda --screenshot (render fuera de pantalla). --window con --screenshot/--frames abre la ventana,
+//!   corre N fotogramas, guarda la captura y sale. Sin mando (gilrs no incluido).
+//!   --bench N (headless): mide N fotogramas fuera de pantalla.
+//!   --script: ver `app::script` (teclas simuladas por tiempo, p. ej. avanzar 2 s).
+use app::game::{Game, Input};
+use app::script::Script;
+use glam::{Mat4, Vec3};
+use render::map::{self, MapScene};
+use render::{assets::Assets, png::encode_png, proc::MeshBuilder, Env, Instance, Model, ProcMaterial, Renderer, DEFAULT_GAMEDATA};
+use std::sync::Arc;
+use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+fn opt(a: &[String], k: &str) -> Option<String> {
+    a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned()
+}
+
+/// Configuración de la línea de órdenes.
+struct Cfg {
+    map: String,
+    screenshot: Option<String>,
+    frames: Option<u32>,
+    script: Script,
+    size: (u32, u32),
+    gamedata: String,
+    bench: Option<u32>,
+}
+
+/// Todo lo que no depende de la ventana: mapa, personaje y estado de F1/F2.
+struct Session {
+    map: MapScene,
+    player: Model,
+    game: Game,
+    env: Env,
+    fog: (f32, f32),
+    t: f32,
+    held: Input,
+    frame: u32,
+}
+
+/// Personaje provisional: cilindro con un "morro" que marca el frente (+Z local).
+fn player_model(r: &mut Renderer, assets: &mut Assets) -> Model {
+    let p = collide_params();
+    let mut b = MeshBuilder::cylinder(p.radius, p.height - 0.1, 16, 2.0);
+    let nose = MeshBuilder::cuboid(0.18, 0.18, 0.3, 1.0).transform(Mat4::from_translation(Vec3::new(0.0, p.height * 0.7, p.radius + 0.1)));
+    let base = b.verts.len() as u32;
+    b.verts.extend(nose.verts);
+    b.tris.extend(nose.tris.iter().map(|t| t.map(|i| i + base)));
+    let strip = b.to_strip().expect("personaje");
+    r.upload_mesh(assets, b.verts, &strip, &ProcMaterial { color: [0.95, 0.45, 0.15, 1.0], ..Default::default() })
+}
+fn collide_params() -> collide::ControllerParams {
+    collide::ControllerParams::default()
+}
+
+fn make_session(r: &mut Renderer, cfg: &Cfg) -> Result<Session, String> {
+    let src = std::fs::read_to_string(&cfg.map).map_err(|e| format!("{}: {e}", cfg.map))?;
+    let world = world::World::parse(&src).map_err(|e| format!("{}: {e}", cfg.map))?;
+    let mut assets = Assets::open_gamedata(&cfg.gamedata).map_err(|e| format!("gamedata: {e}"))?;
+    let base = std::path::Path::new(&cfg.map).parent().unwrap_or(std::path::Path::new("."));
+    let t0 = Instant::now();
+    let map = map::load_map(r, &mut assets, &world, base);
+    for w in &map.warnings {
+        println!("AVISO: {w}");
+    }
+    let cp: Vec<collide::Vec3> = map.col_positions.iter().map(|v| collide::Vec3::new(v[0], v[1], v[2])).collect();
+    let mesh = collide::TriMesh::new(&cp, &map.col_indices);
+    println!("mapa '{}' cargado en {:.1}s: {} instancias, {} triángulos de colisión, {} spawns, {} triggers", map.name, t0.elapsed().as_secs_f32(), map.instances.len(), mesh.len(), map.spawns.len(), map.triggers.len());
+    let (spawn, yaw) = match map.spawns.first() {
+        Some(s) => (s.pos + Vec3::Y * 0.2, s.yaw),
+        None => {
+            println!("AVISO: el mapa no tiene spawn; se usa el origen");
+            (Vec3::new(0.0, map.ground(0.0, 0.0) + 2.0, 0.0), 0.0)
+        }
+    };
+    let game = Game::new(mesh, map.triggers.clone(), spawn, yaw);
+    let player = player_model(r, &mut assets);
+    let env = map.env;
+    Ok(Session { fog: (env.fog_start, env.fog_end), env, map, player, game, t: 0.0, held: Input::default(), frame: 0 })
+}
+
+impl Session {
+    fn instances(&self) -> Vec<Instance<'_>> {
+        let mut v = self.map.render_instances();
+        if !self.game.free {
+            v.push(Instance { model: &self.player, xf: Some(self.game.player_xf()) });
+        }
+        v
+    }
+    fn press(&mut self, key: &str) {
+        match key {
+            "f1" => {
+                self.env.lighting.stages.shadows ^= true;
+                println!("sombras: {}", self.env.lighting.stages.shadows);
+            }
+            "f2" => {
+                let on = self.env.fog_start > 1e8;
+                (self.env.fog_start, self.env.fog_end) = if on { self.fog } else { (1e9, 2e9) };
+                println!("niebla: {on}");
+            }
+            "f3" => {
+                self.game.toggle_free();
+                println!("cámara libre: {}", self.game.free);
+            }
+            _ => {}
+        }
+    }
+    /// Un fotograma de simulación a 60 Hz con la entrada `inp`.
+    fn step(&mut self, dt: f32, inp: Input) {
+        self.held = inp;
+        for ev in self.game.update(dt, &inp) {
+            println!("[trigger] {ev}");
+        }
+        self.t += dt;
+        self.frame += 1;
+    }
+    /// Mide `n` fotogramas fuera de pantalla (incluye la lectura a CPU).
+    fn screenshot_timing(&self, r: &Renderer, (w, h): (u32, u32), n: u32) {
+        let t = Instant::now();
+        for _ in 0..n {
+            r.render_scene(&self.instances(), &self.env, &self.game.camera(), w, h);
+        }
+        println!("bench: {n} fotogramas {w}x{h}: {:.1} ms/fotograma", t.elapsed().as_secs_f32() * 1000.0 / n as f32);
+    }
+    fn screenshot(&self, r: &Renderer, path: &str, (w, h): (u32, u32)) {
+        let img = r.render_scene(&self.instances(), &self.env, &self.game.camera(), w, h);
+        std::fs::write(path, encode_png(w, h, &img)).unwrap();
+        println!("captura escrita: {path} ({w}x{h})");
+    }
+}
+
+fn headless(cfg: Cfg) {
+    let mut r = Renderer::new().expect("wgpu");
+    println!("GPU: {}", r.adapter_name);
+    let mut s = make_session(&mut r, &cfg).unwrap_or_else(|e| panic!("{e}"));
+    let frames = cfg.frames.unwrap_or(300);
+    let dt = 1.0 / 60.0;
+    let p0 = s.game.pos();
+    println!("inicio: pies en ({:.2}, {:.2}, {:.2})", p0.x, p0.y, p0.z);
+    let t0 = Instant::now();
+    for f in 0..frames {
+        let t = f as f32 * dt;
+        let (dy, dp, keys) = cfg.script.instant(t, t + dt);
+        if dy != 0.0 || dp != 0.0 {
+            s.game.look(-dy, dp);
+        }
+        for k in keys {
+            s.press(&k);
+        }
+        s.step(dt, cfg.script.held(t));
+        if f % 30 == 29 {
+            let p = s.game.pos();
+            println!("t={:.1}s pies=({:.2}, {:.2}, {:.2}) suelo={} h={:.2}", t + dt, p.x, p.y, p.z, if s.game.ctrl.grounded { "sí" } else { "no" }, s.map.ground(p.x, p.z));
+        }
+    }
+    println!("{frames} pasos de simulación en {:.2}s", t0.elapsed().as_secs_f32());
+    if let Some(n) = cfg.bench {
+        s.screenshot_timing(&r, cfg.size, n);
+    }
+    if let Some(out) = &cfg.screenshot {
+        let t1 = Instant::now();
+        s.screenshot(&r, out, cfg.size);
+        println!("un fotograma renderizado en {:.0} ms (incluye lectura a CPU)", t1.elapsed().as_secs_f32() * 1000.0);
+    }
+}
+
+// ------------------------------------------------------------------ ventana
+
+struct State {
+    window: Arc<Window>,
+    surface: render::wgpu::Surface<'static>,
+    cfg_surf: render::wgpu::SurfaceConfiguration,
+    presenter: render::present::Presenter,
+    r: Renderer,
+    s: Session,
+    keys: [bool; 8],
+    last: Instant,
+    fps_t: Instant,
+    fps_n: u32,
+    grabbed: bool,
+}
+
+struct App {
+    cfg: Cfg,
+    st: Option<State>,
+    err: Option<String>,
+}
+
+const K_W: usize = 0;
+const K_A: usize = 1;
+const K_S: usize = 2;
+const K_D: usize = 3;
+const K_SPACE: usize = 4;
+const K_SHIFT: usize = 5;
+
+impl State {
+    fn new(el: &ActiveEventLoop, cfg: &Cfg) -> Result<State, String> {
+        let attrs = Window::default_attributes().with_title("DSTS engine").with_inner_size(LogicalSize::new(cfg.size.0, cfg.size.1));
+        let window = Arc::new(el.create_window(attrs).map_err(|e| format!("create_window: {e}"))?);
+        let instance = Renderer::instance();
+        let surface = instance.create_surface(window.clone()).map_err(|e| format!("create_surface: {e}"))?;
+        let mut r = Renderer::with_instance(&instance, Some(&surface))?;
+        println!("GPU: {}", r.adapter_name);
+        let size = window.inner_size();
+        let cfg_surf = r.configure_surface(&surface, size.width, size.height);
+        println!("ventana {}x{}, formato de superficie {:?}", cfg_surf.width, cfg_surf.height, cfg_surf.format);
+        let presenter = r.make_presenter(cfg_surf.format);
+        let s = make_session(&mut r, cfg)?;
+        let mut st = State { window, surface, cfg_surf, presenter, r, s, keys: [false; 8], last: Instant::now(), fps_t: Instant::now(), fps_n: 0, grabbed: false };
+        if cfg.frames.is_none() && cfg.screenshot.is_none() {
+            st.grab(true);
+        }
+        Ok(st)
+    }
+
+    fn grab(&mut self, on: bool) {
+        let mode = if on { CursorGrabMode::Locked } else { CursorGrabMode::None };
+        let ok = self.window.set_cursor_grab(mode).is_ok() || (on && self.window.set_cursor_grab(CursorGrabMode::Confined).is_ok());
+        self.window.set_cursor_visible(!on);
+        self.grabbed = on && ok;
+    }
+
+    fn input(&self) -> Input {
+        let k = |i: usize| self.keys[i] as i32 as f32;
+        let mut inp = Input { fwd: k(K_W) - k(K_S), right: k(K_D) - k(K_A), up: k(K_SPACE) - k(K_SHIFT), jump: self.keys[K_SPACE] };
+        if self.s.game.free {
+            inp.jump = false;
+        } else {
+            inp.up = 0.0;
+        }
+        inp
+    }
+
+    fn redraw(&mut self, el: &ActiveEventLoop, cfg: &Cfg) {
+        let now = Instant::now();
+        let dt = if cfg.frames.is_some() { 1.0 / 60.0 } else { now.duration_since(self.last).as_secs_f32().min(0.1) };
+        self.last = now;
+        let inp = if cfg.script.0.is_empty() {
+            self.input()
+        } else {
+            let t = self.s.t;
+            let (dy, dp, keys) = cfg.script.instant(t, t + dt);
+            if dy != 0.0 || dp != 0.0 {
+                self.s.game.look(-dy, dp);
+            }
+            for k in keys {
+                self.s.press(&k);
+            }
+            cfg.script.held(t)
+        };
+        self.s.step(dt, inp);
+        let (w, h) = (self.cfg_surf.width, self.cfg_surf.height);
+        let ok = self.r.render_to_surface(&self.surface, &self.presenter, &self.s.instances(), &self.s.env, &self.s.game.camera(), w, h);
+        if !ok {
+            let size = self.window.inner_size();
+            self.cfg_surf = self.r.configure_surface(&self.surface, size.width, size.height);
+        }
+        self.fps_n += 1;
+        if self.fps_t.elapsed().as_secs_f32() >= 1.0 {
+            let p = self.s.game.pos();
+            self.window.set_title(&format!("DSTS engine - {} fps - ({:.1}, {:.1}, {:.1})", self.fps_n, p.x, p.y, p.z));
+            if cfg.frames.is_some() {
+                println!("{} fps, pies=({:.2}, {:.2}, {:.2})", self.fps_n, p.x, p.y, p.z);
+            }
+            self.fps_n = 0;
+            self.fps_t = Instant::now();
+        }
+        if let Some(n) = cfg.frames {
+            if self.s.frame >= n {
+                if let Some(out) = &cfg.screenshot {
+                    self.s.screenshot(&self.r, out, (w, h));
+                }
+                el.exit();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.st.is_none() {
+            match State::new(el, &self.cfg) {
+                Ok(s) => self.st = Some(s),
+                Err(e) => {
+                    self.err = Some(e);
+                    el.exit();
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+        let Some(st) = self.st.as_mut() else { return };
+        match ev {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(sz) if sz.width > 0 && sz.height > 0 => st.cfg_surf = st.r.configure_surface(&st.surface, sz.width, sz.height),
+            WindowEvent::Focused(f) if self.cfg.frames.is_none() => st.grab(f),
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                match code {
+                    KeyCode::Escape if down => el.exit(),
+                    KeyCode::KeyW => st.keys[K_W] = down,
+                    KeyCode::KeyA => st.keys[K_A] = down,
+                    KeyCode::KeyS => st.keys[K_S] = down,
+                    KeyCode::KeyD => st.keys[K_D] = down,
+                    KeyCode::Space => st.keys[K_SPACE] = down,
+                    KeyCode::ShiftLeft | KeyCode::ShiftRight => st.keys[K_SHIFT] = down,
+                    KeyCode::F1 if down && !event.repeat => st.s.press("f1"),
+                    KeyCode::F2 if down && !event.repeat => st.s.press("f2"),
+                    KeyCode::F3 if down && !event.repeat => st.s.press("f3"),
+                    _ => {}
+                }
+            }
+            WindowEvent::RedrawRequested => st.redraw(el, &self.cfg),
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, ev: DeviceEvent) {
+        if let (Some(st), DeviceEvent::MouseMotion { delta }) = (self.st.as_mut(), ev) {
+            if st.grabbed {
+                st.s.game.look(delta.0 as f32 * 0.0025, delta.1 as f32 * 0.0025);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(st) = &self.st {
+            st.window.request_redraw();
+        }
+    }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let Some(map) = a.first().filter(|x| !x.starts_with("--")).cloned() else {
+        eprintln!("uso: app mapa.dmap [--headless | --window] [--screenshot out.png] [--frames N] [--script \"w@0-2\"] [--size AxB]");
+        std::process::exit(2);
+    };
+    let size = opt(&a, "--size").map_or((1280, 720), |s| {
+        let (x, y) = s.split_once('x').expect("--size AxB");
+        (x.parse().unwrap(), y.parse().unwrap())
+    });
+    let script = Script::parse(&opt(&a, "--script").unwrap_or_default()).unwrap_or_else(|e| {
+        eprintln!("--script: {e}");
+        std::process::exit(2)
+    });
+    let cfg = Cfg { map, screenshot: opt(&a, "--screenshot"), frames: opt(&a, "--frames").map(|s| s.parse().expect("--frames N")), script, size, gamedata: opt(&a, "--gamedata").unwrap_or(DEFAULT_GAMEDATA.into()), bench: opt(&a, "--bench").map(|s| s.parse().expect("--bench N")) };
+    let want_window = a.iter().any(|x| x == "--window") || !(a.iter().any(|x| x == "--headless") || cfg.screenshot.is_some());
+    if !want_window {
+        return headless(cfg);
+    }
+    let el = EventLoop::new().unwrap_or_else(|e| {
+        eprintln!("No se pudo crear el bucle de eventos / abrir la ventana: {e}");
+        std::process::exit(1)
+    });
+    el.set_control_flow(ControlFlow::Poll);
+    let mut app = App { cfg, st: None, err: None };
+    if let Err(e) = el.run_app(&mut app) {
+        eprintln!("Error del bucle de eventos: {e}");
+        std::process::exit(1);
+    }
+    if let Some(e) = app.err {
+        eprintln!("No se pudo abrir la ventana: {e}");
+        std::process::exit(1);
+    }
+}

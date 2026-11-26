@@ -2,8 +2,7 @@
 //!   Etapas de iluminación: [--flat] [--only-pbr] [--no-pbr] [--no-light] [--no-ibl] [--no-shadow] [--no-fog] [--no-sky] [--no-tonemap] [--exposure x]
 //! Renderiza una escena (terreno procedural + modelos del juego + primitivas) a PNG. Ver `scenes/claro.txt`.
 use glam::{Mat4, Quat, Vec3};
-use render::proc::MeshBuilder;
-use render::scene::{self, Item, PrimKind, Y};
+use render::scene::{self, Item, Y};
 use render::{assets::Assets, png::encode_png, Blend, Camera, Instance, Model, ProcMaterial, Renderer, DEFAULT_GAMEDATA};
 use std::collections::HashMap;
 
@@ -87,14 +86,7 @@ fn main() {
                 }
             }
             Item::Prim { kind, tex, x, y, z, rot, dims, color } => {
-                let d = |i: usize| dims[i];
-                let mb = match kind {
-                    PrimKind::Box => MeshBuilder::cuboid(d(0), d(1), d(2), 2.0),
-                    PrimKind::Roof => MeshBuilder::gable_roof(d(0), d(1), d(2), d(3), 2.0),
-                    PrimKind::Arch => MeshBuilder::arch(d(0), d(1), d(2), 2.0),
-                    PrimKind::Cyl => MeshBuilder::cylinder(d(0), d(1), 20, 2.0),
-                    PrimKind::Panel => MeshBuilder::cuboid(d(0), 0.06, d(1), 1.0).transform(Mat4::from_rotation_x(d(2).to_radians())),
-                };
+                let mb = scene::prim_mesh(*kind, dims);
                 let strip = mb.to_strip().expect("primitiva demasiado grande");
                 let mat = ProcMaterial { textures: [Some(tex.clone()), None, None], color: [color[0], color[1], color[2], 1.0], ..Default::default() };
                 let m = r.upload_mesh(&mut assets, mb.verts, &strip, &mat);

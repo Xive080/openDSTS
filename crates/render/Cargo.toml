@@ -7,6 +7,8 @@ version.workspace = true
 mvgl = { path = "../mvgl" }
 geom = { path = "../geom" }
 anim = { path = "../anim" }
+gltf = { path = "../gltf" }
+world = { path = "../world" }
 wgpu = "24"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }

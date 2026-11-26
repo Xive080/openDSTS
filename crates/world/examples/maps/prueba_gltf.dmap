@@ -1,0 +1,33 @@
+dmap 1
+name prueba_gltf
+camera 25 28 14 42 0 0.8 -1
+sky 0.42 0.55 0.72
+sun 0.45 0.85 0.35 1.1
+ambient 0.62 0.68 0.76 0.34 0.32 0.26
+
+entity sala model ../models/map.glb
+  pos 0 0 0
+
+entity torre model ../models/cube.glb
+  pos 6 1 -2
+  scale 1 2 1
+
+entity caja_proc custom proc:box
+  pos -6 0 2
+  prop texture d04woodfloor01_c
+  prop args 2 2 2 0.55 0.42 0.30
+
+entity pino model game:treel01.geom
+  pos 7 0 3
+  scale 0.6 0.6 0.6
+
+entity inicio spawn
+  pos 0 0 6
+
+entity zona trigger
+  pos 0 1 3
+  half 1.5 1 1.5
+  event entrada_zona
+
+entity farol light point
+  pos 0 3 0

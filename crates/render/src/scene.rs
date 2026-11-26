@@ -1,7 +1,7 @@
 //! Descripción de escena en texto plano (una orden por línea, `#` comenta) y expansión de dispersiones.
 //! Ver `examples/scenes/claro.txt` para todas las órdenes.
 
-use crate::{terrain::{Plateau, Pond, Terrain}, Env};
+use crate::{proc::MeshBuilder, terrain::{Plateau, Pond, Terrain}, Env};
 use glam::Vec3;
 
 /// Coordenada vertical: `g` = sobre el suelo del terreno, o un valor absoluto.
@@ -24,6 +24,17 @@ pub enum PrimKind {
     Cyl,
     /// `w d tilt_grados`: placa fina inclinada alrededor de X.
     Panel,
+}
+
+/// Malla de una primitiva con sus dimensiones (ver [`PrimKind`]); `dims` debe traer las que pide cada tipo.
+pub fn prim_mesh(kind: PrimKind, d: &[f32]) -> MeshBuilder {
+    match kind {
+        PrimKind::Box => MeshBuilder::cuboid(d[0], d[1], d[2], 2.0),
+        PrimKind::Roof => MeshBuilder::gable_roof(d[0], d[1], d[2], d[3], 2.0),
+        PrimKind::Arch => MeshBuilder::arch(d[0], d[1], d[2], 2.0),
+        PrimKind::Cyl => MeshBuilder::cylinder(d[0], d[1], 20, 2.0),
+        PrimKind::Panel => MeshBuilder::cuboid(d[0], 0.06, d[1], 1.0).transform(glam::Mat4::from_rotation_x(d[2].to_radians())),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

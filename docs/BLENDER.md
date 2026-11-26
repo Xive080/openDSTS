@@ -29,3 +29,10 @@ glTF es Y arriba, mano derecha, metros. El cargador devuelve eso tal cual; `to_e
 - Solo UV0; CUBICSPLINE se degrada a lineal (sin tangentes); canales `weights` ignorados.
 - Si faltan normales se generan suaves. Líneas/puntos se descartan.
 - Texturas embebidas o externas PNG/JPEG; hasta 4 influencias de hueso por vértice (JOINTS_0/WEIGHTS_0).
+
+## Verlo en el motor
+- Un modelo/mapa glTF suelto: `cargo run --release -p render --example render_gltf -- mapa.glb salida.png [--yaw g --pitch g] [--target x,y,z --dist m]` (PBR, sombras, mips; `--show-col` dibuja los `COL_*`). Código: `render::gltf_scene` (`Renderer::load_gltf`).
+  Materiales: color base x factor (sRGB), metal/rugosidad (G/B, lineal), normal (tangentes generadas por UV si faltan), emisivo, alpha Opaque/Mask/Blend. Sin culling (todo a doble cara). Pendiente: oclusión, colores de vértice, KHR_texture_transform, piel/animación en el mapa.
+- Un `.dmap`: `render_map mapa.dmap salida.png [--cam yaw,pitch,dist,fov,tx,ty,tz]`. Una entidad `model ruta.glb` (relativa al .dmap) o `game:nombre.geom`. Prop `collide none|col|mesh` (por defecto, en glTF, solo los nodos `COL_*` colisionan). Los nodos `Spawn_*` crean puntos de aparición. Reglas completas en `crates/render/src/map.rs`. Ejemplo: `crates/world/examples/maps/prueba_gltf.dmap` (el glb de prueba sale de `tools/make_gltf.py`).
+- Recorrerlo: `app mapa.dmap` (ventana; WASD, ratón, Espacio, Esc, F1 sombras, F2 niebla, F3 cámara libre) o sin ventana: `app mapa.dmap --headless --frames 240 --script "w@0.3-3;space@2-2.1" --screenshot out.png`.
+- Ejes: el motor usa los de glTF (Y arriba, mano derecha, metros); no hace falta convertir. Frente del personaje/spawn = +Z glTF (eje -Y de Blender).

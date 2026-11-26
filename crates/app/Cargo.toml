@@ -1,0 +1,12 @@
+[package]
+name = "app"
+edition.workspace = true
+version.workspace = true
+description = "Ventana interactiva (winit + wgpu) y modo headless para recorrer un .dmap"
+
+[dependencies]
+render = { path = "../render" }
+world = { path = "../world" }
+collide = { path = "../collide" }
+glam = "0.29"
+winit = "0.30"

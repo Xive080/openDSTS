@@ -110,8 +110,65 @@ pub fn flat_cube(device: &wgpu::Device, queue: &wgpu::Queue, rgba: [u8; 4]) -> w
     tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() })
 }
 
+/// Caras (+X,-X,+Y,-Y,+Z,-Z) RGBA8 sRGB de un cielo degradado de `n` px: horizonte claro, cenit azul, suelo pardo.
+pub fn sky_gradient_faces(n: u32) -> Vec<u8> {
+    let lerp = |a: [f32; 3], b: [f32; 3], t: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
+    let (zen, hor, gnd) = ([0.40, 0.58, 0.88], [0.80, 0.86, 0.92], [0.30, 0.27, 0.24]);
+    let px = |c: [f32; 3]| [c[0], c[1], c[2]].map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+    let mut out = Vec::new();
+    for face in 0..6 {
+        for row in 0..n {
+            let y = 1.0 - 2.0 * (row as f32 + 0.5) / n as f32;
+            let c = match face {
+                2 => zen,
+                3 => gnd,
+                _ if y >= 0.0 => lerp(hor, zen, y.powf(0.6)),
+                _ => lerp(hor, gnd, (-y * 3.0).min(1.0)),
+            };
+            for _ in 0..n {
+                let p = px(c);
+                out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+        }
+    }
+    out
+}
+
+/// Cubemap de cielo degradado (para reflejos de materiales sin entorno propio, p. ej. glTF).
+pub fn sky_gradient_cube(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let n = 8;
+    let tex = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("cubo cielo"),
+            size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 6 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &sky_gradient_faces(n),
+    );
+    tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() })
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn cielo_degradado_tiene_tamano_y_orden() {
+        let f = sky_gradient_faces(8);
+        assert_eq!(f.len(), 6 * 8 * 8 * 4);
+        // cara lateral: arriba más azul que el horizonte, abajo más oscuro
+        let at = |face: usize, row: usize| &f[(face * 64 + row * 8) * 4..][..3];
+        assert!(at(0, 0)[2] > at(0, 0)[0] && at(0, 0)[0] < at(0, 3)[0]);
+        assert!(at(0, 7)[0] < at(0, 3)[0]);
+    }
+
     use super::*;
 
     fn hdr(w: u32, mips: u32, dxgi: u32) -> Vec<u8> {

@@ -5,8 +5,11 @@
 pub mod assets;
 pub mod cubemap;
 pub mod dds;
+pub mod gltf_scene;
+pub mod map;
 pub mod lighting;
 pub mod png;
+pub mod present;
 pub mod proc;
 pub mod scene;
 pub mod terrain;
@@ -20,6 +23,7 @@ use vertex::Vertex;
 use wgpu::util::DeviceExt;
 
 pub use assets::{Assets, DEFAULT_GAMEDATA};
+pub use wgpu;
 pub use lighting::{Lighting, Stages};
 pub use skin::Mat3x4;
 
@@ -121,6 +125,8 @@ struct MaterialU {
     emissive: [f32; 4],
     /// x: hay normal, y: hay _RM, z: hay entorno, w: hay emisivo.
     has: [f32; 4],
+    /// Solo materiales glTF (`params.w` = 1): x rugosidad, y metal (factores), z escala de normal.
+    mr: [f32; 4],
 }
 
 /// Texturas y parámetros adicionales de un material (etapa PBR); los vacíos usan texturas neutras.
@@ -133,6 +139,9 @@ struct Extra {
     tangents: Vec<[f32; 4]>,
     unlit: bool,
     casts_shadow: bool,
+    /// Material glTF: `_RM` se lee como G = rugosidad, B = metal, con factores `mr`.
+    gltf: bool,
+    mr: [f32; 4],
 }
 
 /// Cámara orbital.
@@ -160,6 +169,29 @@ impl Camera {
     }
 }
 
+/// Índices de una malla: tira u16 con reinicio 0xFFFF (juego) o lista de triángulos u32 (glTF).
+pub(crate) enum Idx<'a> {
+    Strip(&'a [u16]),
+    List(&'a [u32]),
+}
+impl Idx<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Idx::Strip(s) => bytemuck::cast_slice(s),
+            Idx::List(l) => bytemuck::cast_slice(l),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Idx::Strip(s) => s.len(),
+            Idx::List(l) => l.len(),
+        }
+    }
+    fn is_list(&self) -> bool {
+        matches!(self, Idx::List(_))
+    }
+}
+
 /// Una malla subida a la GPU con su material y su paleta.
 pub struct DrawMesh {
     vb: wgpu::Buffer,
@@ -167,6 +199,8 @@ pub struct DrawMesh {
     tb: wgpu::Buffer,
     ib: wgpu::Buffer,
     icount: u32,
+    /// Lista de triángulos con índices u32 (glTF); si no, tira u16 con reinicio.
+    list: bool,
     mat_bg: wgpu::BindGroup,
     pal_buf: wgpu::Buffer,
     pal_bg: wgpu::BindGroup,
@@ -191,9 +225,11 @@ pub struct Model {
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipelines: [wgpu::RenderPipeline; 3],
+    /// Índice = `lista * 3 + mezcla` (lista: triángulos con índices u32; si no, tiras u16 con reinicio).
+    pipelines: [wgpu::RenderPipeline; 6],
     sky_pipeline: wgpu::RenderPipeline,
-    shadow_pipeline: wgpu::RenderPipeline,
+    /// Pasada de profundidad: [tiras, listas].
+    shadow_pipelines: [wgpu::RenderPipeline; 2],
     globals_bgl: wgpu::BindGroupLayout,
     shadow_bgl: wgpu::BindGroupLayout,
     shadow_sampler: wgpu::Sampler,
@@ -204,6 +240,8 @@ pub struct Renderer {
     default_rm: wgpu::TextureView,
     black: wgpu::TextureView,
     flat_cube: wgpu::TextureView,
+    /// Cielo degradado: reflejo de entorno de los materiales glTF.
+    sky_cube: wgpu::TextureView,
     cube_cache: HashMap<String, Option<wgpu::TextureView>>,
     mat_bgl: wgpu::BindGroupLayout,
     pal_bgl: wgpu::BindGroupLayout,
@@ -211,6 +249,7 @@ pub struct Renderer {
     white: wgpu::TextureView,
     cache: HashMap<String, Option<wgpu::TextureView>>,
     pub adapter_name: String,
+    adapter: wgpu::Adapter,
     /// Dibujar las mallas de contorno (materiales `MTR_line*`, casco invertido). Sin culling de caras
     /// frontales se tapan el modelo, así que por defecto se omiten.
     pub outlines: bool,
@@ -218,6 +257,15 @@ pub struct Renderer {
     pub skip_untextured: bool,
     /// Iluminación usada por `render` (las escenas pasan la suya en `Env::lighting`).
     pub lighting: Lighting,
+}
+
+/// Estado de primitiva: tiras u16 con reinicio (juego) o listas de triángulos (glTF). Sin culling: el shader orienta la normal.
+fn prim_state(list: bool) -> wgpu::PrimitiveState {
+    if list {
+        wgpu::PrimitiveState { cull_mode: None, topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() }
+    } else {
+        wgpu::PrimitiveState { cull_mode: None, topology: wgpu::PrimitiveTopology::TriangleStrip, strip_index_format: Some(wgpu::IndexFormat::Uint16), ..Default::default() }
+    }
 }
 
 fn bgl_entry(binding: u32, vis: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
@@ -233,9 +281,19 @@ fn uniform_ty() -> wgpu::BindingType {
 impl Renderer {
     /// Crea el dispositivo (Vulkan, con TEXTURE_COMPRESSION_BC) y los pipelines.
     pub fn new() -> Result<Self, String> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..Default::default() });
+        Self::with_instance(&Self::instance(), None)
+    }
+
+    /// Instancia Vulkan de wgpu (hay que crear la superficie de una ventana con esta misma instancia).
+    pub fn instance() -> wgpu::Instance {
+        wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..Default::default() })
+    }
+
+    /// Como [`Renderer::new`] pero con una instancia dada y, si hay ventana, el adaptador compatible con su superficie.
+    pub fn with_instance(instance: &wgpu::Instance, surface: Option<&wgpu::Surface>) -> Result<Self, String> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: surface,
             ..Default::default()
         }))
         .ok_or("sin adaptador Vulkan")?;
@@ -293,7 +351,7 @@ impl Renderer {
             wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs },
             wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &tattrs },
         ];
-        let mk = |blend: Option<wgpu::BlendState>, depth_write: bool| {
+        let mk = |blend: Option<wgpu::BlendState>, depth_write: bool, list: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: None,
                 layout: Some(&layout),
@@ -309,7 +367,7 @@ impl Renderer {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
                 }),
-                primitive: wgpu::PrimitiveState { cull_mode: None, topology: wgpu::PrimitiveTopology::TriangleStrip, strip_index_format: Some(wgpu::IndexFormat::Uint16), ..Default::default() },
+                primitive: prim_state(list),
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: depth_write,
@@ -326,14 +384,14 @@ impl Renderer {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent::OVER,
         };
-        let pipelines = [mk(None, true), mk(Some(wgpu::BlendState::ALPHA_BLENDING), false), mk(Some(add), false)];
+        let pipelines = [mk(None, true, false), mk(Some(wgpu::BlendState::ALPHA_BLENDING), false, false), mk(Some(add), false, false), mk(None, true, true), mk(Some(wgpu::BlendState::ALPHA_BLENDING), false, true), mk(Some(add), false, true)];
         // Pasada de profundidad del sol: mismo vértice, alpha-test en `fs_shadow`, sin color, una muestra.
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mk_shadow = |list: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sombra"),
             layout: Some(&shadow_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &vbufs },
             fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_shadow"), compilation_options: Default::default(), targets: &[] }),
-            primitive: wgpu::PrimitiveState { cull_mode: None, topology: wgpu::PrimitiveTopology::TriangleStrip, strip_index_format: Some(wgpu::IndexFormat::Uint16), ..Default::default() },
+            primitive: prim_state(list),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: true,
@@ -345,6 +403,7 @@ impl Renderer {
             multiview: None,
             cache: None,
         });
+        let shadow_pipelines = [mk_shadow(false), mk_shadow(true)];
         // Cielo: triángulo a pantalla completa en el plano lejano, sin escribir profundidad.
         let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("cielo"),
@@ -422,12 +481,13 @@ impl Renderer {
             &[255, 255, 255, 255],
         );
         let white = wt.create_view(&Default::default());
+        let sky_cube = cubemap::sky_gradient_cube(&device, &queue);
         Ok(Self {
             device,
             queue,
             pipelines,
             sky_pipeline,
-            shadow_pipeline,
+            shadow_pipelines,
             globals_bgl,
             shadow_bgl,
             shadow_sampler,
@@ -435,6 +495,7 @@ impl Renderer {
             flat_normal,
             default_rm,
             black,
+            sky_cube,
             flat_cube,
             cube_cache: HashMap::new(),
             mat_bgl,
@@ -443,6 +504,7 @@ impl Renderer {
             white,
             cache: HashMap::new(),
             adapter_name,
+            adapter,
             outlines: false,
             skip_untextured: false,
             lighting: Lighting::default(),
@@ -488,10 +550,11 @@ impl Renderer {
 
     /// Crea la `DrawMesh` (buffers + bind groups) de una malla ya decodificada.
     #[allow(clippy::too_many_arguments)]
-    fn make_draw(&self, verts: Vec<Vertex>, idx: &[u16], color: [f32; 4], params: [f32; 4], blend: Blend, tex: &[wgpu::TextureView; 3], skinned: bool, palette: Vec<u32>, ex: Extra) -> DrawMesh {
+    fn make_draw(&self, verts: Vec<Vertex>, idx: Idx, color: [f32; 4], params: [f32; 4], blend: Blend, tex: &[wgpu::TextureView; 3], skinned: bool, palette: Vec<u32>, ex: Extra) -> DrawMesh {
         let mut params = params;
         params[2] = if ex.unlit { 1.0 } else { 0.0 };
-        let mu = MaterialU { color, params, pbr: ex.pbr, emissive: ex.emissive, has: ex.has };
+        params[3] = if ex.gltf { 1.0 } else { 0.0 };
+        let mu = MaterialU { color, params, pbr: ex.pbr, emissive: ex.emissive, has: ex.has, mr: ex.mr };
         let mat_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM });
         let mat_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -515,13 +578,13 @@ impl Renderer {
         let mut tangents = ex.tangents;
         tangents.resize(verts.len(), [0.0; 4]);
         let tb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&tangents), usage: wgpu::BufferUsages::VERTEX });
-        let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(idx), usage: wgpu::BufferUsages::INDEX });
-        DrawMesh { vb, tb, ib, icount: idx.len() as u32, mat_bg, pal_buf, pal_bg, blend, skinned, palette, vertices: verts, casts_shadow: ex.casts_shadow }
+        let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: idx.bytes(), usage: wgpu::BufferUsages::INDEX });
+        DrawMesh { vb, tb, ib, icount: idx.len() as u32, list: idx.is_list(), mat_bg, pal_buf, pal_bg, blend, skinned, palette, vertices: verts, casts_shadow: ex.casts_shadow }
     }
 
     /// Extras neutros (sin normal/_RM/emisivo/entorno).
     fn neutral_extra(&self, tangents: Vec<[f32; 4]>, casts_shadow: bool) -> Extra {
-        Extra { tex: [self.flat_normal.clone(), self.default_rm.clone(), self.black.clone(), self.flat_cube.clone()], has: [0.0; 4], pbr: [1.0, 1.0, 1.0, 0.0], emissive: [1.0, 1.0, 1.0, 0.0], tangents, unlit: false, casts_shadow }
+        Extra { tex: [self.flat_normal.clone(), self.default_rm.clone(), self.black.clone(), self.flat_cube.clone()], has: [0.0; 4], pbr: [1.0, 1.0, 1.0, 0.0], emissive: [1.0, 1.0, 1.0, 0.0], tangents, unlit: false, casts_shadow, gltf: false, mr: [1.0, 1.0, 1.0, 0.0] }
     }
 
     /// Sube una malla procedural (tira con reinicio 0xFFFF) como un `Model` de una sola malla.
@@ -541,7 +604,7 @@ impl Renderer {
         }
         let params = [0.0, if mat.terrain { 1.0 } else { 0.0 }, 0.0, 0.0];
         let ex = self.neutral_extra(Vec::new(), mat.blend == Blend::Opaque);
-        let d = self.make_draw(verts, strip, mat.color, params, mat.blend, &tex, false, Vec::new(), ex);
+        let d = self.make_draw(verts, Idx::Strip(strip), mat.color, params, mat.blend, &tex, false, Vec::new(), ex);
         let caster_aabb = caster_bounds(std::slice::from_ref(&d));
         Model { draws: vec![d], textures_ok: ok, textures_missing: missing, caster_aabb }
     }
@@ -639,7 +702,7 @@ impl Renderer {
             };
             let t = [tex.clone(), self.white.clone(), self.white.clone()];
             let ex = self.pbr_extra(g, m, assets, lighting::decode_tangents(g, m), blend);
-            draws.push(self.make_draw(verts, &idx, color, params, blend, &t, vertex::is_skinned(m), m.palette.clone(), ex));
+            draws.push(self.make_draw(verts, Idx::Strip(&idx), color, params, blend, &t, vertex::is_skinned(m), m.palette.clone(), ex));
         }
         let caster_aabb = caster_bounds(&draws);
         Model { draws, textures_ok: ok, textures_missing: missing, caster_aabb }
@@ -661,9 +724,8 @@ impl Renderer {
         self.render_scene(&[Instance { model, xf: None }], &env, cam, w, h)
     }
 
-    /// Dibuja varias instancias (cada una con su matriz de modelo) con el entorno `env`.
-    /// Opacas primero, luego mezcla alfa de atrás adelante y aditivas.
-    pub fn render_scene(&self, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
+    /// Codifica la escena completa (sombras, cielo, opacos, mezcla) y devuelve el codificador y la textura resuelta.
+    fn encode_scene(&self, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32) -> (wgpu::CommandEncoder, wgpu::Texture) {
         let d = &self.device;
         let aspect = w as f32 / h as f32;
         let lt = &env.lighting;
@@ -753,11 +815,8 @@ impl Renderer {
         let tdesc = |format, sc, usage| wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: sc, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] };
         let msaa = d.create_texture(&tdesc(COLOR_FORMAT, MSAA, wgpu::TextureUsages::RENDER_ATTACHMENT)).create_view(&Default::default());
         let depth = d.create_texture(&tdesc(DEPTH_FORMAT, MSAA, wgpu::TextureUsages::RENDER_ATTACHMENT)).create_view(&Default::default());
-        let resolve = d.create_texture(&tdesc(COLOR_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC));
+        let resolve = d.create_texture(&tdesc(COLOR_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING));
         let rview = resolve.create_view(&Default::default());
-        let row = w * 4; // 1280*4 ya es múltiplo de 256; en general se rellena
-        let padded = row.div_ceil(256) * 256;
-        let out = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: (padded * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         let mut enc = d.create_command_encoder(&Default::default());
         // --- pasadas de sombra: una por cascada, con globals propios (viewproj = matriz de la luz)
         if let Some(t) = &shadow_tex {
@@ -777,16 +836,21 @@ impl Renderer {
                     }),
                     ..Default::default()
                 });
-                pass.set_pipeline(&self.shadow_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
-                for ii in 0..insts.len() {
-                    for dm in insts[ii].model.draws.iter().filter(|x| x.casts_shadow) {
-                        pass.set_bind_group(1, &dm.mat_bg, &[]);
-                        pass.set_bind_group(2, pals[ii].as_ref().map_or(&dm.pal_bg, |p| &p.1), &[]);
-                        pass.set_vertex_buffer(0, dm.vb.slice(..));
-                        pass.set_vertex_buffer(1, dm.tb.slice(..));
-                        pass.set_index_buffer(dm.ib.slice(..), wgpu::IndexFormat::Uint16);
-                        pass.draw_indexed(0..dm.icount, 0, 0..1);
+                for list in [false, true] {
+                    pass.set_pipeline(&self.shadow_pipelines[list as usize]);
+                    for ii in 0..insts.len() {
+                        if !cascade_sees(&casc_vp[c], &insts[ii]) {
+                            continue;
+                        }
+                        for dm in insts[ii].model.draws.iter().filter(|x| x.casts_shadow && x.list == list) {
+                            pass.set_bind_group(1, &dm.mat_bg, &[]);
+                            pass.set_bind_group(2, pals[ii].as_ref().map_or(&dm.pal_bg, |p| &p.1), &[]);
+                            pass.set_vertex_buffer(0, dm.vb.slice(..));
+                            pass.set_vertex_buffer(1, dm.tb.slice(..));
+                            pass.set_index_buffer(dm.ib.slice(..), if list { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 });
+                            pass.draw_indexed(0..dm.icount, 0, 0..1);
+                        }
                     }
                 }
             }
@@ -814,19 +878,33 @@ impl Renderer {
             pass.set_bind_group(0, &gbg, &[]);
             pass.set_bind_group(3, &sbg, &[]);
             for mode in [Blend::Opaque, Blend::Alpha, Blend::Additive] {
-                pass.set_pipeline(&self.pipelines[mode as usize]);
-                for &ii in &order {
-                    for dm in insts[ii].model.draws.iter().filter(|x| x.blend == mode) {
-                        pass.set_bind_group(1, &dm.mat_bg, &[]);
-                        pass.set_bind_group(2, pals[ii].as_ref().map_or(&dm.pal_bg, |p| &p.1), &[]);
-                        pass.set_vertex_buffer(0, dm.vb.slice(..));
-                        pass.set_vertex_buffer(1, dm.tb.slice(..));
-                        pass.set_index_buffer(dm.ib.slice(..), wgpu::IndexFormat::Uint16);
-                        pass.draw_indexed(0..dm.icount, 0, 0..1);
+                for list in [false, true] {
+                    pass.set_pipeline(&self.pipelines[list as usize * 3 + mode as usize]);
+                    for &ii in &order {
+                        for dm in insts[ii].model.draws.iter().filter(|x| x.blend == mode && x.list == list) {
+                            pass.set_bind_group(1, &dm.mat_bg, &[]);
+                            pass.set_bind_group(2, pals[ii].as_ref().map_or(&dm.pal_bg, |p| &p.1), &[]);
+                            pass.set_vertex_buffer(0, dm.vb.slice(..));
+                            pass.set_vertex_buffer(1, dm.tb.slice(..));
+                            pass.set_index_buffer(dm.ib.slice(..), if list { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 });
+                            pass.draw_indexed(0..dm.icount, 0, 0..1);
+                        }
                     }
                 }
             }
         }
+        (enc, resolve)
+    }
+
+    /// Dibuja varias instancias (cada una con su matriz de modelo) con el entorno `env`.
+    /// Opacas primero, luego mezcla alfa de atrás adelante y aditivas. Devuelve RGBA8 (sRGB) de `w`x`h`.
+    pub fn render_scene(&self, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
+        let d = &self.device;
+        let (mut enc, resolve) = self.encode_scene(insts, env, cam, w, h);
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let row = w * 4;
+        let padded = row.div_ceil(256) * 256;
+        let out = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: (padded * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: &resolve, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             wgpu::TexelCopyBufferInfo { buffer: &out, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) } },
@@ -843,6 +921,21 @@ impl Renderer {
         }
         img
     }
+}
+
+/// ¿Puede la instancia dejar sombra dentro de la cascada `vp` (ortográfica)? Descarta las que quedan fuera en X o Y de la luz.
+fn cascade_sees(vp: &Mat4, i: &Instance) -> bool {
+    let Some((l, h)) = i.model.caster_aabb else { return false };
+    let Some(m) = i.xf else { return true };
+    let mut out = [true; 4]; // todas a la izquierda / derecha / abajo / arriba
+    for p in lighting::aabb_corners(l, h) {
+        let c = vp.project_point3(m.transform_point3(p));
+        out[0] &= c.x < -1.05;
+        out[1] &= c.x > 1.05;
+        out[2] &= c.y < -1.05;
+        out[3] &= c.y > 1.05;
+    }
+    !out.iter().any(|&o| o)
 }
 
 /// AABB (mundo) de todos los casters de las instancias; las de paleta propia (huesos) se amplían un 25 %.
