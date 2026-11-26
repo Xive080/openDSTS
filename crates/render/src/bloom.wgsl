@@ -113,7 +113,7 @@ const GAIN: vec3<f32> = vec3<f32>(0.89, 0.865, 0.745);
 const LIFT: vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);
 // multiplicadores (espacio de pantalla) aplicados solo a los tonos verdes / azul-cian
 const GR_TINT: vec3<f32> = vec3<f32>(0.92, 0.94, 0.85);
-const WA_TINT: vec3<f32> = vec3<f32>(0.70, 0.865, 0.90);
+const WA_TINT: vec3<f32> = vec3<f32>(0.80, 0.90, 0.92);
 fn grade_photo(lin: vec3<f32>) -> vec3<f32> {
     var g = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
     g = g * GAIN + LIFT * (1.0 - g);
@@ -121,6 +121,13 @@ fn grade_photo(lin: vec3<f32>) -> vec3<f32> {
     let wg = smoothstep(0.14, 0.20, h.x) * (1.0 - smoothstep(0.38, 0.46, h.x)) * smoothstep(0.05, 0.25, h.y);
     let wb = smoothstep(0.46, 0.52, h.x) * (1.0 - smoothstep(0.66, 0.74, h.x)) * smoothstep(0.05, 0.25, h.y);
     g = g * mix(vec3<f32>(1.0), GR_TINT, wg) * mix(vec3<f32>(1.0), WA_TINT, wb);
+    // saturación por tonos (medida contra la foto): marrones/naranjas (roca, casa, tierra) y verdes oscuros (copas) un poco más
+    // vivos; el agua menos saturada y algo más clara
+    let lg = dot(g, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let warm = (1.0 - smoothstep(0.08, 0.14, h.x)) * smoothstep(0.08, 0.25, h.y);
+    let dark_green = wg * (1.0 - smoothstep(0.22, 0.42, lg));
+    let k = 1.0 + 0.20 * warm + 0.22 * dark_green - 0.30 * wb;
+    g = mix(vec3<f32>(lg), g, k) * (1.0 + 0.14 * wb);
     return pow(max(g, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
