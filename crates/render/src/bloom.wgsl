@@ -110,7 +110,7 @@ fn hsv2rgb(c: vec3<f32>) -> vec3<f32> {
 // Paleta de la foto: hierba oliva apagada (verde -> amarillo, menos saturado, algo más claro/seco) y agua azul petróleo
 // (azul -> verdeazulado, más oscuro). Ajustado midiendo medias de clase foto vs. motor (ver informe).
 const GAIN: vec3<f32> = vec3<f32>(0.89, 0.865, 0.745);
-const LIFT: vec3<f32> = vec3<f32>(0.010, 0.012, 0.016);
+const LIFT: vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);
 // multiplicadores (espacio de pantalla) aplicados solo a los tonos verdes / azul-cian
 const GR_TINT: vec3<f32> = vec3<f32>(0.92, 0.94, 0.85);
 const WA_TINT: vec3<f32> = vec3<f32>(0.70, 0.865, 0.90);
@@ -158,6 +158,13 @@ fn fs_composite(o: O) -> @location(0) vec4<f32> {
     c = mix(vec3<f32>(l), c, p.b.x);
     c = (c - vec3<f32>(0.5)) * p.b.y + vec3<f32>(0.5);
     c = c * p.tint.rgb;
+    if (grade) {
+        // negros más profundos en las sombras: punto negro + curva de pie (solo afecta a lo oscuro)
+        let bp = 0.015;
+        c = max(c - vec3<f32>(bp), vec3<f32>(0.0)) / (1.0 - bp);
+        let lw = 1.0 - smoothstep(0.0, 0.45, luma(c));
+        c = mix(c, pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.22)), lw);
+    }
     if (p.texel.z > 0.5) {
         // viñeteado leve y dithering triangular (evita bandas en degradados oscuros)
         let q = o.uv * 2.0 - vec2<f32>(1.0);
