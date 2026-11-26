@@ -9,7 +9,7 @@ fog 0.62 0.74 0.84 60 220 0.0015
 sun 0.45 0.85 0.35 1.0
 ambient 0.62 0.70 0.78 0.34 0.32 0.26
 # look foto: exposicion saturacion contraste bloom
-look 0.30 0.80 1.0 0.25 8191
+look 0.30 0.76 1.0 0.25 8191
 
 entity terreno model ../../../../../DSTS-textures/maps/claro_terreno.glb
   pos 0 0 0
