@@ -29,7 +29,7 @@ ARGS = MM.ARGS
 ONLY = ARGS.get("only", "")
 LEAF_N = int(ARGS.get("leaves", 2600))
 LEAF_TINT = np.array([float(v) for v in ARGS.get("tint", "0.80,0.78,0.60").split(",")], np.float32)      # correccion por canal frente a la foto (medias de copa 47,63,31)
-GREEN = float(ARGS.get("green", 1.38))       # factor de brillo global de la paleta (ajuste frente a la foto)
+GREEN = float(ARGS.get("green", 2.1))       # factor de brillo global de la paleta (ajuste frente a la foto)
 
 # ---------------------------------------------------------------------------------------------------------------
 # Paleta de hojas: atlas NV variantes (columnas) x NL niveles de brillo (filas); cada celda es una hoja con vena y punta
@@ -559,7 +559,7 @@ def build_forest(T, bushes, rng):
             (pp, zc), = [PR.project(np.array([[x, 1.5, z]]), MM.cam_target(hh))]
             if zc[0] > 0 and -260 < pp[0, 0] < PR.W + 260 and -260 < pp[0, 1] < PR.HN + 260:
                 vis = True
-        if vis or any((x - px) ** 2 + (z - pz) ** 2 < 8.5 for (px, pz) in pts):
+        if vis or z > W.z1 + 2.5 or any((x - px) ** 2 + (z - pz) ** 2 < 8.5 for (px, pz) in pts):    # z>: junto al ojo de la camara Sur (ver crown cercano)
             continue
         pts.append((x, z))
         if len(pts) >= 230:

@@ -7,6 +7,8 @@
 //!   y los triggers, y guarda --screenshot (render fuera de pantalla). --window con --screenshot/--frames abre la ventana,
 //!   corre N fotogramas, guarda la captura y sale. Sin mando (gilrs no incluido).
 //!   --bench N (headless): mide N fotogramas fuera de pantalla.
+//!   --record DIR --path ruta.txt [--fps 30]: graba un vídeo (PNG numerados) con cámara cinematográfica; cada línea de la ruta es
+//!   `t x y z tx ty tz [fov_grados]` (ojo y objetivo; interpolación Catmull-Rom). Con ffmpeg: -framerate 30 -i DIR/f_%05d.png.
 //!   --script: ver `app::script` (teclas simuladas por tiempo, p. ej. avanzar 2 s).
 use app::game::{Game, Input};
 use app::script::Script;
@@ -196,10 +198,78 @@ impl Session {
     }
 }
 
+/// Fotograma clave de la ruta cinematográfica: tiempo, ojo, objetivo, fov (grados).
+struct Key {
+    t: f32,
+    eye: Vec3,
+    tgt: Vec3,
+    fov: f32,
+}
+
+fn parse_path(src: &str) -> Vec<Key> {
+    let mut v = Vec::new();
+    for l in src.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let n: Vec<f32> = l.split_whitespace().map(|x| x.parse().unwrap_or_else(|_| panic!("ruta: número inválido `{x}` en `{l}`"))).collect();
+        assert!(n.len() >= 7, "ruta: faltan campos en `{l}` (t x y z tx ty tz [fov])");
+        v.push(Key { t: n[0], eye: Vec3::new(n[1], n[2], n[3]), tgt: Vec3::new(n[4], n[5], n[6]), fov: n.get(7).copied().unwrap_or(55.0) });
+    }
+    assert!(v.len() >= 2, "ruta: hacen falta al menos 2 fotogramas clave");
+    v.sort_by(|a, b| a.t.total_cmp(&b.t));
+    v
+}
+
+fn catmull(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f32) -> Vec3 {
+    let (u2, u3) = (u * u, u * u * u);
+    0.5 * ((2.0 * p1) + (p2 - p0) * u + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2 + (3.0 * p1 - p0 - 3.0 * p2 + p3) * u3)
+}
+
+/// Cámara de la ruta en el instante `t` (Catmull-Rom con tiempos de los extremos duplicados).
+fn path_camera(k: &[Key], t: f32) -> render::Camera {
+    let t = t.clamp(k[0].t, k[k.len() - 1].t);
+    let i = (0..k.len() - 1).rev().find(|&i| k[i].t <= t).unwrap_or(0);
+    let (a, b) = (&k[i], &k[i + 1]);
+    let u = if b.t > a.t { ((t - a.t) / (b.t - a.t)).clamp(0.0, 1.0) } else { 0.0 };
+    let u = u * u * (3.0 - 2.0 * u) * 0.35 + u * 0.65; // arranque/parada suaves sin frenar del todo entre claves
+    let g = |j: isize| &k[j.clamp(0, k.len() as isize - 1) as usize];
+    let (p0, p3) = (g(i as isize - 1), g(i as isize + 2));
+    let eye = catmull(p0.eye, a.eye, b.eye, p3.eye, u);
+    let tgt = catmull(p0.tgt, a.tgt, b.tgt, p3.tgt, u);
+    render::Camera { eye, target: tgt, near: 0.1, far: 400.0, fov_y: (a.fov + (b.fov - a.fov) * u).to_radians() }
+}
+
+fn record(s: &mut Session, r: &Renderer, cfg: &Cfg, dir: &str) {
+    let path = opt(&cfg.args, "--path").unwrap_or_else(|| panic!("--record necesita --path ruta.txt"));
+    let keys = parse_path(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")));
+    let fps: f32 = opt(&cfg.args, "--fps").map_or(30.0, |x| x.parse().expect("--fps N"));
+    std::fs::create_dir_all(dir).unwrap();
+    if !s.game.free {
+        s.game.toggle_free(); // oculta al personaje provisional
+    }
+    let total = keys[keys.len() - 1].t - keys[0].t;
+    let n = (total * fps).round() as u32;
+    let t0 = Instant::now();
+    for f in 0..=n {
+        let t = keys[0].t + f as f32 / fps;
+        s.t = t;
+        r.anim_time.set(t);
+        let cam = path_camera(&keys, t);
+        let img = r.render_scene_ex(&s.instances(), &s.env, &cam, cfg.size.0, cfg.size.1, &s.extras());
+        std::fs::write(format!("{dir}/f_{f:05}.png"), encode_png(cfg.size.0, cfg.size.1, &img)).unwrap();
+        if f % 30 == 0 {
+            println!("grabado {f}/{n} ({:.0}s)", t0.elapsed().as_secs_f32());
+        }
+    }
+    println!("{} fotogramas en {dir}", n + 1);
+}
+
 fn headless(cfg: Cfg) {
     let mut r = Renderer::new().expect("wgpu");
     println!("GPU: {}", r.adapter_name);
     let mut s = make_session(&mut r, &cfg).unwrap_or_else(|e| panic!("{e}"));
+    if let Some(dir) = opt(&cfg.args, "--record") {
+        record(&mut s, &r, &cfg, &dir);
+        return;
+    }
     let frames = cfg.frames.unwrap_or(300);
     let dt = 1.0 / 60.0;
     let p0 = s.game.pos();
