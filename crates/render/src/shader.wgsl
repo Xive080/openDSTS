@@ -461,12 +461,28 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
     // detalle fino de hierba (grano de 1-2 cm en mundo): la textura horneada del suelo no llega a esa escala; se desvanece
     // con la huella del píxel para no parpadear a distancia
     if ((g.flags.z & Q_GRASS_DETAIL) != 0u && mat.mr.w > 2.5 && mat.mr.w < 3.5) {
-        let p1 = f.wpos.xz * 38.0;
-        let p2 = f.wpos.xz * 22.0 + vec2<f32>(17.3, 5.1);
+        // proyección triplanar: en pendientes el grano no se estira (antes solo se proyectaba desde arriba)
+        let ng = normalize(f.normal);
+        var wt = pow(abs(ng), vec3<f32>(4.0));
+        wt = wt / (wt.x + wt.y + wt.z);
+        let slope = 1.0 - smoothstep(0.78, 0.95, abs(ng.y));
+        // la textura horneada está proyectada desde arriba: en laderas se estira; se sustituye su detalle por su color medio
+        let lowc = textureSampleLevel(tex, samp, f.uv, 3.5);
+        t = vec4<f32>(mix(t.rgb, lowc.rgb, slope * 0.9), t.a);
+        let pa1 = f.wpos.zy * 38.0;
+        let pb1 = f.wpos.xy * 38.0;
+        let pc1 = f.wpos.xz * 38.0;
+        let pa2 = f.wpos.zy * 22.0 + vec2<f32>(17.3, 5.1);
+        let pb2 = f.wpos.xy * 22.0 + vec2<f32>(17.3, 5.1);
+        let pc2 = f.wpos.xz * 22.0 + vec2<f32>(17.3, 5.1);
+        let p1 = pc1;
+        let p2 = pc2;
         let fw = max(length(fwidth(p1)), 1e-4);
         let amp = 0.40 * (1.0 - smoothstep(0.65, 1.6, fw));
-        let gn = (vnoise(p1) - 0.5) * 0.6 + (vnoise(p2) - 0.5) * 0.4;
-        let hn = vnoise(p2 * 1.9 + vec2<f32>(3.7, 8.2)) - 0.5;   // variación de matiz: briznas más amarillas / más azuladas
+        let n1 = vnoise(pa1) * wt.x + vnoise(pb1) * wt.z + vnoise(pc1) * wt.y;
+        let n2 = vnoise(pa2) * wt.x + vnoise(pb2) * wt.z + vnoise(pc2) * wt.y;
+        let gn = (n1 - 0.5) * 0.6 + (n2 - 0.5) * 0.4;
+        let hn = (vnoise(pa2 * 1.9 + vec2<f32>(3.7, 8.2)) * wt.x + vnoise(pb2 * 1.9 + vec2<f32>(3.7, 8.2)) * wt.z + vnoise(pc2 * 1.9 + vec2<f32>(3.7, 8.2)) * wt.y) - 0.5;
         t = vec4<f32>(t.rgb * (1.0 + gn * amp * 4.6) * (vec3<f32>(1.0) + hn * amp * vec3<f32>(0.9, 0.2, -0.8)), t.a);
     }
     let matte = (g.flags.z & Q_MATTE) != 0u && !(mat.mr.w > 0.5 && mat.mr.w < 1.5);
