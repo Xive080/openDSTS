@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mvgl", "crates/geom"]
+members = ["crates/mvgl", "crates/geom", "crates/anim"]
 
 [workspace.package]
 edition = "2021"

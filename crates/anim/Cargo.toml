@@ -1,0 +1,8 @@
+[package]
+name = "anim"
+edition.workspace = true
+version.workspace = true
+
+[dev-dependencies]
+mvgl = { path = "../mvgl" }
+geom = { path = "../geom" }
