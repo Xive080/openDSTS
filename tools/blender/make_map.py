@@ -648,7 +648,7 @@ def grass_albedo(X, Z):
     f2 = NZ[4](X / 0.011, Z / 0.013) - 0.5
     f3 = NZ[1](X / 0.034 + 7.3, Z / 0.031 - 3.1) - 0.5
     speck = sstep2(0.80, 0.97, NZ[3](X / 0.016 + 11.1, Z / 0.016)) * 0.55       # puntas de brizna secas/claras
-    lum = 1.0 + 0.20 * v1 + 0.22 * v2 + 0.34 * v3 + 1.25 * f1 + 1.05 * f2 + 0.6 * f3 + speck * 1.8
+    lum = 1.0 + 0.20 * v1 + 0.22 * v2 + 0.10 * v3 + 0.30 * f1 + 0.26 * f2 + 0.12 * f3 + speck * 0.4   # el grano fino real lo pone el shader (bit 32768)
     blade = f2
     hue = (fbm(X / 4.0, Z / 4.0, 1, 2) - 0.5)
     col = GRASS_ALB[None, None, :] * lum[..., None]

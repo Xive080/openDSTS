@@ -27,6 +27,8 @@ const Q_FOLIAGE: u32 = 256u;
 const Q_WATER: u32 = 512u;
 const Q_FOG: u32 = 1024u;
 const Q_CONTACT: u32 = 4096u;
+const Q_MATTE: u32 = 16384u;
+const Q_GRASS_DETAIL: u32 = 32768u;
 // Canal verde del mapa de normales: apunta hacia +v (convención D3D), la misma dirección que la bitangente
 // cross(N,T)*w de los vértices del juego (verificado, ver informe). +1 = tal cual; -1 invertiría el relieve.
 const NORMAL_Y: f32 = 1.0;
@@ -456,6 +458,19 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
         }
     }
     rough = clamp(rough, 0.05, 1.0);
+    // detalle fino de hierba (grano de 1-2 cm en mundo): la textura horneada del suelo no llega a esa escala; se desvanece
+    // con la huella del píxel para no parpadear a distancia
+    if ((g.flags.z & Q_GRASS_DETAIL) != 0u && mat.mr.w > 2.5 && mat.mr.w < 3.5) {
+        let p1 = f.wpos.xz * 38.0;
+        let p2 = f.wpos.xz * 22.0 + vec2<f32>(17.3, 5.1);
+        let fw = max(length(fwidth(p1)), 1e-4);
+        let amp = 0.40 * (1.0 - smoothstep(0.65, 1.6, fw));
+        let gn = (vnoise(p1) - 0.5) * 0.6 + (vnoise(p2) - 0.5) * 0.4;
+        let hn = vnoise(p2 * 1.9 + vec2<f32>(3.7, 8.2)) - 0.5;   // variación de matiz: briznas más amarillas / más azuladas
+        t = vec4<f32>(t.rgb * (1.0 + gn * amp * 4.6) * (vec3<f32>(1.0) + hn * amp * vec3<f32>(0.9, 0.2, -0.8)), t.a);
+    }
+    let matte = (g.flags.z & Q_MATTE) != 0u && !(mat.mr.w > 0.5 && mat.mr.w < 1.5);
+    if (matte) { rough = max(rough, 0.62 + 0.38 * rough); }
     let water = (g.flags.z & Q_WATER) != 0u && mat.mr.w > 0.5 && mat.mr.w < 1.5;
     if (water) {
         // agua: normales de ondas a dos octavas (ruido de mundo), rugosidad mínima para que el sol no queme y color de fondo oscuro
@@ -481,7 +496,7 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
     let alpha = rough * rough;
     let nv = max(dot(n, v), 1e-3);
     let diffuse_col = t.rgb * (1.0 - metal);
-    let f0 = mix(vec3<f32>(0.04 * mat.pbr.x), t.rgb, metal);
+    let f0 = mix(vec3<f32>(0.04 * mat.pbr.x * select(1.0, 0.45, matte)), t.rgb * select(1.0, 0.5, matte), metal * select(1.0, 0.6, matte));
 
     var col: vec3<f32>;
     var sun_vis = 1.0;

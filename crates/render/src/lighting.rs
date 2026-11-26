@@ -48,6 +48,10 @@ pub const Q_POST: u32 = 2048;
 pub const Q_CONTACT: u32 = 4096;
 /// AgX en lugar del filmic calibrado (opcional; no incluido en el 8191 por defecto).
 pub const Q_AGX: u32 = 8192;
+/// Acabado mate: sube la rugosidad y baja el reflejo base (excepto agua).
+pub const Q_MATTE: u32 = 16384;
+/// Detalle fino de hierba en coordenadas de mundo (grano de 1-2 cm) sobre los materiales del suelo.
+pub const Q_GRASS_DETAIL: u32 = 32768;
 /// Radio (texels de la cascada) de la penumbra de las sombras suaves.
 pub const SOFT_SHADOW_TEXELS: f32 = 2.6;
 /// Ganancia del cielo como fuente de luz (ambiente difuso y reflejo): el cielo aporta ~1/4 de lo que el sol.
