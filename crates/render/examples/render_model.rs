@@ -1,4 +1,5 @@
 //! Uso: render_model <nombre.geom> [salida.png] [--yaw grados] [--pitch grados] [--trim %] [--outlines] [--gamedata dir]
+//!   Etapas de iluminación (todas activas por defecto): [--flat] [--only-pbr] [--no-pbr] [--no-light] [--no-ibl] [--no-shadow] [--no-fog] [--no-sky] [--no-tonemap] [--exposure x]
 //! Dibuja el modelo con sus texturas de color a 1280x720 (sin ventana) y guarda un PNG.
 use render::{assets::Assets, bounds, robust_bounds, png::encode_png, Camera, Renderer, DEFAULT_GAMEDATA};
 
@@ -17,6 +18,7 @@ fn main() {
     let g = geom::Geom::parse(&data).expect("geom inválido");
     let mut r = Renderer::new().expect("wgpu");
     r.outlines = a.iter().any(|x| x == "--outlines");
+    r.lighting.apply_cli(&a);
     println!("GPU: {}", r.adapter_name);
     let model = r.load_model(&g, &mut assets);
     println!("{} mallas dibujables, {} texturas cargadas, sin textura: {:?}", model.draws.len(), model.textures_ok, model.textures_missing);

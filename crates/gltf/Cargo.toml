@@ -1,0 +1,10 @@
+[package]
+name = "gltf"
+edition.workspace = true
+version.workspace = true
+description = "Cargador glTF 2.0 / GLB puro (sin wgpu) para el motor DSTS"
+
+[dependencies]
+serde_json = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

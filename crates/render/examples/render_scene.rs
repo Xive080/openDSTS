@@ -1,4 +1,5 @@
 //! Uso: render_scene <escena.txt> [salida.png] [--yaw g] [--pitch g] [--dist m] [--fov g] [--size AxB] [--gamedata dir]
+//!   Etapas de iluminación: [--flat] [--only-pbr] [--no-pbr] [--no-light] [--no-ibl] [--no-shadow] [--no-fog] [--no-sky] [--no-tonemap] [--exposure x]
 //! Renderiza una escena (terreno procedural + modelos del juego + primitivas) a PNG. Ver `scenes/claro.txt`.
 use glam::{Mat4, Quat, Vec3};
 use render::proc::MeshBuilder;
@@ -29,6 +30,7 @@ fn main() {
     let mut assets = Assets::open_gamedata(opt(&a, "--gamedata").unwrap_or(DEFAULT_GAMEDATA.into())).expect("gamedata");
     let mut r = Renderer::new().expect("wgpu");
     r.skip_untextured = true;
+    sc.env.lighting.apply_cli(&a);
     println!("GPU: {}", r.adapter_name);
 
     let mut models: Vec<Model> = Vec::new();

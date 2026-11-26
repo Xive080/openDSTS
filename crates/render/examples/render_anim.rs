@@ -1,4 +1,4 @@
-//! Uso: render_anim <modelo.geom> <anim.anim> [frame] [salida.png] [--yaw g] [--pitch g] [--outlines]
+//! Uso: render_anim <modelo.geom> <anim.anim> [frame] [salida.png] [--yaw g] [--pitch g] [--outlines] [--flat|--no-pbr|--no-light|--no-ibl|--no-shadow|--no-fog|--no-sky|--no-tonemap|--only-pbr] [--exposure x]
 //! Posa el personaje con la paleta `M · W_anim · inv(W_rest)` (M = identidad: desconocida) y lo dibuja a 1280x720.
 use glam::Mat4;
 use render::skin::{joint_palette, to_3x4, world_matrices, Mat3x4, IDENTITY_3X4};
@@ -10,7 +10,7 @@ fn opt(a: &[String], k: &str) -> Option<String> {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let pos: Vec<&String> = a.iter().enumerate().filter(|(i, x)| !x.starts_with("--") && (*i == 0 || !a[*i - 1].starts_with("--") || a[*i - 1] == "--outlines")).map(|(_, x)| x).collect();
+    let pos: Vec<&String> = a.iter().enumerate().filter(|(i, x)| !x.starts_with("--") && (*i == 0 || !a[*i - 1].starts_with("--") || render::lighting::is_bool_flag(&a[*i - 1]))).map(|(_, x)| x).collect();
     let (gname, aname) = (pos.first().expect("uso: render_anim modelo.geom anim.anim [frame] [out.png]"), pos.get(1).expect("falta .anim"));
     let frame: f32 = pos.get(2).map_or(0.0, |s| s.parse().expect("frame"));
     let out = pos.get(3).cloned().cloned().unwrap_or_else(|| format!("{aname}.f{frame}.png"));
@@ -40,6 +40,7 @@ fn main() {
 
     let mut r = Renderer::new().expect("wgpu");
     r.outlines = a.iter().any(|x| x == "--outlines");
+    r.lighting.apply_cli(&a);
     let model = r.load_model(&g, &mut assets);
     println!("{} mallas, {} texturas, sin textura: {:?}", model.draws.len(), model.textures_ok, model.textures_missing);
     // Paleta por malla: skinned -> entrada j = P[mesh.palette[j]]; rígida -> entrada 0 = P[palette[0]].

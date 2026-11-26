@@ -1,0 +1,201 @@
+dmap 1
+name claro
+camera 0 46 50 42 2 0 -3
+sky 0.16 0.24 0.17
+fog 0.5 0.6 0.55 70 160
+sun 0.45 0.85 0.35 0.9
+ambient 0.62 0.68 0.76 0.34 0.32 0.26
+
+entity terrain_01 custom proc:terrain
+  prop args 46 250 7 0.55 3.5 grass_01_c soil_01_c sandbag_01_c
+
+entity plateau_01 custom proc:plateau
+  prop args 4 -70 70 -26 6 4
+
+entity pond_01 custom proc:pond
+  prop args 22 -9 9 6.5 1.6 -0.25
+
+entity path_01 custom proc:path
+  prop args 3.2 3 26 5 18 1 11 -3 5.5 6 3 13 -2 12 -8
+
+entity patch_01 custom proc:patch
+  prop args -15 8 3.5
+
+entity patch_02 custom proc:patch
+  prop args 8 24 3
+
+entity patch_03 custom proc:patch
+  prop args 24 4 2.5
+
+entity keepout_01 custom proc:keepout
+  prop args 0 -3 11
+
+entity keepout_02 custom proc:keepout
+  prop args -17 5 6
+
+entity keepout_03 custom proc:keepout
+  prop args 4 18 6
+
+entity box_01 custom proc:box
+  pos -6.5 0 -2
+  prop snap ground
+  prop texture d04woodfloor01_c
+  prop args 5 3.0 4.2 0.55 0.42 0.30
+
+entity roof_01 custom proc:roof
+  pos -6.5 3 -2
+  prop texture tile_13_c
+  prop args 5 4.2 1.7 0.4 0.22 0.20 0.20
+
+entity box_02 custom proc:box
+  pos -6.5 0 0.15
+  prop snap ground
+  prop texture walllow01_c
+  prop args 1.4 2.2 0.2 0.1 0.1 0.1
+
+entity box_03 custom proc:box
+  pos 3 0 -4
+  prop snap ground
+  prop texture d04woodfloor01_c
+  prop args 8 3.2 5 0.50 0.40 0.28
+
+entity roof_02 custom proc:roof
+  pos 3 3.2 -4
+  prop texture rooftop_01_c
+  prop args 8 5 0.9 0.3 0.55 0.45 0.32
+
+entity arch_01 custom proc:arch
+  pos 3 0 0.2
+  rot 0 0.70710677 0 0.70710677
+  prop snap ground
+  prop texture rooftop_01_c
+  prop args 3.2 1.7 5.5 0.28 0.62 0.36
+
+entity box_04 custom proc:box
+  pos 6.5 3.2 -4
+  prop texture d04woodfloor01_c
+  prop args 0.6 1.0 0.6 0.3 0.3 0.3
+
+entity box_05 custom proc:box
+  pos -17 0 4
+  prop snap ground
+  prop texture d04woodfloor01_c
+  prop args 3.4 2.6 3.4 0.62 0.55 0.45
+
+entity box_06 custom proc:box
+  pos -17 2.6 4
+  prop texture tile_20_c
+  prop args 3.8 0.25 3.8 1.2 0.55 0.45
+
+entity panel_01 custom proc:panel
+  pos -17 2.95 4.2
+  prop texture tile_10_c
+  prop args 2.6 2.2 -25 0.25 0.3 0.45
+
+entity box_07 custom proc:box
+  pos -17 0 5.7
+  prop snap ground
+  prop texture walllow01_c
+  prop args 1.0 1.8 0.1 0.12 0.12 0.12
+
+entity box_08 custom proc:box
+  pos 7 0 15
+  prop snap ground
+  prop texture floorbolt01_c
+  prop args 5 0.12 5 0.8 0.85 0.9
+
+entity box_09 custom proc:box
+  pos 12.2 0 15
+  prop snap ground
+  prop texture floorbolt01_c
+  prop args 5 0.12 5 0.8 0.85 0.9
+
+entity box_10 custom proc:box
+  pos 7 0 20.2
+  prop snap ground
+  prop texture floorbolt01_c
+  prop args 5 0.12 5 0.8 0.85 0.9
+
+entity box_11 custom proc:box
+  pos 12.5 -0.12 -9.5
+  rot 0 0.17364818 0 0.9848077
+  prop texture d04woodfloor01_c
+  prop args 0.9 0.1 2.3 0.5 0.4 0.3
+
+entity box_12 custom proc:box
+  pos 14.3 -0.12 -11.3
+  rot 0 0.5 0 0.8660254
+  prop texture d04woodfloor01_c
+  prop args 0.9 0.1 2.3 0.5 0.4 0.3
+
+entity box_13 custom proc:box
+  pos 16.6 -0.12 -12.5
+  rot 0 0.57357645 0 0.81915206
+  prop texture d04woodfloor01_c
+  prop args 0.9 0.1 2.3 0.5 0.4 0.3
+
+entity roca_01 model game:d07cliff01a.geom
+  pos 10 0 -28
+  rot 0 0.08715574 0 0.9961947
+  scale 1.6 1.6 1.6
+  prop snap ground
+
+entity roca_02 model game:d07cliff01b.geom
+  pos 15 0 -29
+  rot 0 0.9848077 0 -0.1736482
+  scale 1.76 1.76 1.76
+  prop snap ground
+
+entity roca_03 model game:d07cliff01c.geom
+  pos 20 0 -30
+  rot 0 0.34202012 0 0.9396926
+  scale 1.92 1.92 1.92
+  prop snap ground
+
+entity roca_04 model game:d07cliff01a.geom
+  pos 25 0 -28
+  rot 0 0.86602545 0 0.49999997
+  scale 1.76 1.76 1.76
+  prop snap ground
+
+entity roca_05 model game:d07cliff01b.geom
+  pos 30 0 -29
+  rot 0 0.50000006 0 -0.8660254
+  scale 1.92 1.92 1.92
+  prop snap ground
+
+entity roca_06 model game:d07cliff01g.geom
+  pos 35 0 -28
+  rot 0 0.9659258 0 0.25881907
+  scale 1.76 1.76 1.76
+  prop snap ground
+
+entity roca_07 model game:d07cliff01e.geom
+  pos 40 0 -29
+  rot 0 0.17364818 0 0.9848077
+  scale 1.92 1.92 1.92
+  prop snap ground
+
+entity roca_08 model game:d07cliff01d.geom
+  pos 45 0 -28
+  rot 0 0.57357645 0 0.81915206
+  scale 1.6 1.6 1.6
+  prop snap ground
+
+entity roca_09 model game:d07cliff01c.geom
+  pos 8 0 -22
+  rot 0 0.42261827 0 0.90630776
+  scale 1.12 1.12 1.12
+  prop snap ground
+
+entity scatter_01 custom proc:scatter
+  prop args treel01.geom -40 -40 -19 28 110 1 0.5 0.75
+
+entity scatter_02 custom proc:scatter
+  prop args treel03.geom -40 -40 -19 28 30 2 0.5 0.7
+
+entity scatter_03 custom proc:scatter
+  prop args treel01.geom -19 20 46 42 90 3 0.5 0.75
+
+entity scatter_04 custom proc:scatter
+  prop args treel01.geom -40 -44 5 -30 40 4 0.5 0.7

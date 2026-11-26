@@ -1,0 +1,7 @@
+[package]
+name = "collide"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+world = { path = "../world" }

@@ -1,0 +1,321 @@
+//! Iluminación y materiales "estilo juego": parámetros, etapas activables y matemática pura (testeable)
+//! de cascadas de sombra, tonemapping filmic y decodificación de tangentes.
+//!
+//! Procedencia de las constantes por defecto (captura RenderDoc `dsts_frame9586.rdc`, parque; búsqueda de
+//! vec4 consecutivos en los buffers de constantes del frame):
+//! - Dirección HACIA el sol `(-0.34063, 0.76604, 0.54511)` (elevación 50°): aparece en los registros de luz
+//!   (tipo "sol", w = 1 / sombra) con repeticiones en todo el frame. CONFIRMED (valor), HIGH (significado).
+//! - Color del sol HDR `(4.356, 4.176, 4.050)`: vec4 contiguo al registro anterior. MEDIUM.
+//! - Luz de relleno azulada, dirección `(0.21985, 0.76604, 0.60402)` y color `(1.6054, 2.5865, 3.300)`:
+//!   segundo registro direccional sin sombra (cielo). MEDIUM (valor) / LOW (papel exacto).
+//! - Divisiones de cascada en metros `22.2 / 84.2 / 226.2 / 626.2` (cuatro cascadas en el juego). MEDIUM.
+//! - Exposición: NO hallada de forma fiable (el valor `1.6581` junto al sol podría ser intensidad/exposición);
+//!   el valor por defecto se ajusta a mano contra la captura de pantalla. LOW.
+
+use crate::vertex::half_to_f32;
+use geom::{Geom, Mesh};
+use glam::{Mat4, Vec3, Vec4};
+
+/// Número de cascadas de sombra (el juego usa 4; aquí 3 por coste).
+pub const CASCADES: usize = 3;
+/// Resolución de cada cascada.
+pub const SHADOW_RES: u32 = 2048;
+/// Divisiones de cascada del juego (m); la última es el alcance máximo. MEDIUM.
+pub const GAME_SPLITS: [f32; 4] = [22.2, 84.2, 226.2, 626.2];
+
+/// Etapas activables (para comparar). Todas activas = aspecto "juego"; todas inactivas = luz plana antigua.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stages {
+    /// Etapa 1: mapa de normales, `_RM` (rugosidad/metal), emisivo, GGX con luz plana.
+    pub pbr: bool,
+    /// Etapa 2: sol HDR + relleno azul + ambiente hemisférico (si no, hemisferio/sol del `Env` antiguo).
+    pub light: bool,
+    /// Etapa 2: reflexión de entorno con el cubemap `Env` del material (slot 0x20).
+    pub ibl: bool,
+    /// Etapa 3: sombras en cascada del sol con PCF.
+    pub shadows: bool,
+    /// Etapa 4: niebla exponencial de distancia + altura (si no, niebla suavizada antigua).
+    pub fog: bool,
+    /// Etapa 4: cielo degradado con disco solar.
+    pub sky: bool,
+    /// Etapa 4: exposición + tonemapping filmic.
+    pub tonemap: bool,
+}
+
+impl Stages {
+    pub const ALL: Stages = Stages { pbr: true, light: true, ibl: true, shadows: true, fog: true, sky: true, tonemap: true };
+    pub const NONE: Stages = Stages { pbr: false, light: false, ibl: false, shadows: false, fog: false, sky: false, tonemap: false };
+    /// Máscara de bits para el shader (`F_*` en `shader.wgsl`).
+    pub fn bits(&self) -> u32 {
+        (self.pbr as u32) | (self.light as u32) << 1 | (self.ibl as u32) << 2 | (self.shadows as u32) << 3 | (self.fog as u32) << 4 | (self.sky as u32) << 5 | (self.tonemap as u32) << 6
+    }
+}
+
+/// Parámetros de iluminación (espacio lineal HDR).
+#[derive(Debug, Clone, Copy)]
+pub struct Lighting {
+    pub stages: Stages,
+    /// Color HDR del sol (multiplicado por `Env::light_dir.w`).
+    pub sun_color: [f32; 3],
+    pub fill_dir: [f32; 3],
+    pub fill_color: [f32; 3],
+    /// Cielo/suelo del ambiente hemisférico (HDR, ya con el relleno incluido en la parte del cielo).
+    pub ambient_sky: [f32; 3],
+    pub ambient_ground: [f32; 3],
+    pub exposure: f32,
+    /// Escala de la reflexión de entorno (el cubemap es LDR).
+    pub ibl_strength: f32,
+    /// Densidad de la niebla de altura (1/m) y caída con la altura (1/m); base en Y.
+    pub height_density: f32,
+    pub height_falloff: f32,
+    pub height_base: f32,
+    /// Colores del cielo (horizonte y cénit), lineales, ya en espacio de pantalla (no pasan por exposición).
+    pub sky_horizon: [f32; 3],
+    pub sky_zenith: [f32; 3],
+}
+
+impl Default for Lighting {
+    fn default() -> Self {
+        Lighting {
+            stages: Stages::ALL,
+            sun_color: [4.356, 4.176, 4.050],
+            fill_dir: [0.21985, 0.76604, 0.60402],
+            fill_color: [1.6054, 2.5865, 3.3],
+            ambient_sky: [0.04, 0.14, 0.30],
+            ambient_ground: [0.16, 0.14, 0.12],
+            exposure: 0.40,
+            ibl_strength: 0.8,
+            height_density: 0.002,
+            height_falloff: 0.06,
+            height_base: 0.0,
+            sky_horizon: [0.60, 0.74, 0.92],
+            sky_zenith: [0.10, 0.28, 0.68],
+        }
+    }
+}
+
+impl Lighting {
+    /// Interpreta banderas de línea de órdenes: `--flat` (todo apagado, aspecto antiguo), `--no-pbr`,
+    /// `--no-light`, `--no-ibl`, `--no-shadow`, `--no-fog`, `--no-sky`, `--no-tonemap`, `--exposure x`,
+    /// `--only-pbr` (solo etapa 1).
+    pub fn apply_cli(&mut self, a: &[String]) {
+        let has = |k: &str| a.iter().any(|x| x == k);
+        if has("--flat") {
+            self.stages = Stages::NONE;
+        }
+        if has("--only-pbr") {
+            self.stages = Stages { pbr: true, ..Stages::NONE };
+        }
+        if has("--no-pbr") {
+            self.stages.pbr = false;
+        }
+        if has("--no-light") {
+            self.stages.light = false;
+        }
+        if has("--no-ibl") {
+            self.stages.ibl = false;
+        }
+        if has("--no-shadow") {
+            self.stages.shadows = false;
+        }
+        if has("--no-fog") {
+            self.stages.fog = false;
+        }
+        if has("--no-sky") {
+            self.stages.sky = false;
+        }
+        if has("--no-tonemap") {
+            self.stages.tonemap = false;
+        }
+        if let Some(v) = a.iter().position(|x| x == "--exposure").and_then(|i| a.get(i + 1)).and_then(|s| s.parse().ok()) {
+            self.exposure = v;
+        }
+    }
+}
+
+/// ¿Es una bandera booleana de línea de órdenes (sin valor a continuación)?
+pub fn is_bool_flag(a: &str) -> bool {
+    matches!(a, "--outlines" | "--flat" | "--only-pbr" | "--no-pbr" | "--no-light" | "--no-ibl" | "--no-shadow" | "--no-fog" | "--no-sky" | "--no-tonemap")
+}
+
+/// Curva filmic de Narkowicz (aproximación de ACES) para un canal lineal ya multiplicado por la exposición.
+pub fn filmic(x: f32) -> f32 {
+    let x = x.max(0.0);
+    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+}
+
+/// Divisiones de cascada (distancia de vista, m) proporcionales a las del juego y limitadas por el plano lejano.
+/// Devuelve los límites `[near, s0, s1, s2]`.
+pub fn cascade_splits(near: f32, far: f32) -> [f32; CASCADES + 1] {
+    let reach = far.min(GAME_SPLITS[CASCADES - 1]).max(near * 1.01);
+    let mut s = [near; CASCADES + 1];
+    for i in 0..CASCADES {
+        s[i + 1] = (reach * GAME_SPLITS[i] / GAME_SPLITS[CASCADES - 1]).max(near * 1.001);
+    }
+    s
+}
+
+/// Las 8 esquinas (mundo) del tramo `[d0, d1]` (distancia de vista) del frustum de una cámara.
+pub fn frustum_slice(eye: Vec3, target: Vec3, fov_y: f32, aspect: f32, d0: f32, d1: f32) -> [Vec3; 8] {
+    let fwd = (target - eye).normalize();
+    let right = fwd.cross(Vec3::Y).normalize_or_zero();
+    let right = if right == Vec3::ZERO { Vec3::X } else { right };
+    let up = right.cross(fwd);
+    let th = (fov_y * 0.5).tan();
+    let mut out = [Vec3::ZERO; 8];
+    for (i, d) in [d0, d1].into_iter().enumerate() {
+        let (hh, hw) = (th * d, th * d * aspect);
+        let c = eye + fwd * d;
+        for (j, (sx, sy)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].into_iter().enumerate() {
+            out[i * 4 + j] = c + right * (sx * hw) + up * (sy * hh);
+        }
+    }
+    out
+}
+
+/// Esfera envolvente (centro, radio) de un conjunto de puntos (centro del AABB: estable ante rotación de cámara no es
+/// necesario; basta que cubra).
+pub fn bounding_sphere(pts: &[Vec3]) -> (Vec3, f32) {
+    let c = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
+    let r = pts.iter().map(|p| p.distance(c)).fold(0.0, f32::max);
+    (c, r)
+}
+
+/// Matriz vista-proyección ortográfica de una cascada: cubre la esfera `(c, r)` mirando contra el sol
+/// (`to_sun` = dirección HACIA la luz) y se extiende `back` metros hacia el sol para incluir casters.
+/// La posición se ajusta a la rejilla de texels para que las sombras no "naden" al mover la cámara.
+pub fn cascade_matrix(c: Vec3, r: f32, to_sun: Vec3, back: f32, res: u32) -> Mat4 {
+    let l = to_sun.normalize();
+    let up = if l.y.abs() > 0.99 { Vec3::X } else { Vec3::Y };
+    let view = Mat4::look_at_rh(c + l * back, c, up);
+    let texel = 2.0 * r / res as f32;
+    // ajuste a texel del centro en espacio de luz
+    let cl = view.transform_point3(c);
+    let snapped = Vec3::new((cl.x / texel).round() * texel, (cl.y / texel).round() * texel, cl.z);
+    let shift = Mat4::from_translation(snapped - cl);
+    let proj = Mat4::orthographic_rh(-r, r, -r, r, 0.0, back + r);
+    proj * shift * view
+}
+
+/// Las 8 esquinas del AABB.
+pub fn aabb_corners(lo: Vec3, hi: Vec3) -> [Vec3; 8] {
+    std::array::from_fn(|i| Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }))
+}
+
+/// Cuánto retroceder hacia el sol para abarcar un AABB de casters: máxima proyección sobre `to_sun` menos la del
+/// centro de la cascada.
+pub fn back_extent(c: Vec3, to_sun: Vec3, lo: Vec3, hi: Vec3, min_back: f32) -> f32 {
+    let l = to_sun.normalize();
+    let m = aabb_corners(lo, hi).iter().map(|p| (*p - c).dot(l)).fold(f32::MIN, f32::max);
+    m.max(min_back)
+}
+
+/// Tangentes (semántica 3, half4 @20 en los .geom vistos; w = ±1 signo de la bitangente). Ceros si la malla no las trae.
+pub fn decode_tangents(g: &Geom, m: &Mesh) -> Vec<[f32; 4]> {
+    let Some(a) = m.attrs.iter().find(|a| a.semantic == 3 && a.comps == 4 && a.format == 8) else {
+        return vec![[0.0; 4]; m.vcount as usize];
+    };
+    let raw = g.vertices(m);
+    let stride = m.stride as usize;
+    (0..m.vcount as usize)
+        .map(|i| {
+            let o = i * stride + a.offset as usize;
+            let h = |k: usize| half_to_f32(u16::from_le_bytes(raw[o + 2 * k..o + 2 * k + 2].try_into().unwrap()));
+            let t = [h(0), h(1), h(2), h(3)];
+            if t.iter().all(|x| x.is_finite()) {
+                t
+            } else {
+                [0.0; 4]
+            }
+        })
+        .collect()
+}
+
+/// Parámetros PBR a partir de los parámetros del material del juego: `(pbr, emisivo)` como vec4.
+/// - `pbr = (especular, reflexión, intensidad emisiva, 0)`.
+/// - `emisivo = (r, g, b, 0)`.
+///
+/// Ids: 0x12d (vec3) + 0x12e (float) = color e intensidad emisivos (HIGH: coinciden con `EmissiveColor` 12 B +
+/// `EmissiveIntensity` 4 B del `$Params` y solo aparecen con la textura 0x12f). 0x21 = fuerza de reflexión
+/// (LOW: rango 0.3–1.0, junto a la textura de entorno). El resto de ids (0x1c, 0x1e, 0x9c, 0x1f, 0x95...) no
+/// están identificados y no se usan.
+pub fn pbr_from_params(params: &[(u16, [f32; 4])]) -> ([f32; 4], [f32; 4]) {
+    let get = |id: u16| params.iter().find(|p| p.0 == id).map(|p| p.1);
+    let refl = get(0x21).map_or(1.0, |v| v[0]).clamp(0.0, 2.0);
+    let em_col = get(0x12d).map_or([1.0; 3], |v| [v[0], v[1], v[2]]);
+    let em_int = get(0x12e).map_or(1.0, |v| v[0]);
+    ([1.0, refl, em_int, 0.0], [em_col[0], em_col[1], em_col[2], 0.0])
+}
+
+/// Vec4 de glam a array (azúcar).
+pub fn v4(v: Vec4) -> [f32; 4] {
+    v.to_array()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filmic_monotona_y_acotada() {
+        assert_eq!(filmic(0.0), 0.0);
+        let mut p = 0.0;
+        for i in 1..100 {
+            let v = filmic(i as f32 * 0.2);
+            assert!(v >= p && v <= 1.0);
+            p = v;
+        }
+        assert!(filmic(100.0) > 0.99);
+        assert!((filmic(0.18) - 0.267).abs() < 0.02);
+    }
+
+    #[test]
+    fn splits_crecientes_y_limitados() {
+        let s = cascade_splits(0.1, 1000.0);
+        assert!((s[3] - 226.2).abs() < 1e-3 && (s[1] - 22.2).abs() < 1e-3 && (s[2] - 84.2).abs() < 1e-3);
+        assert!(s.windows(2).all(|w| w[1] > w[0]));
+        let s = cascade_splits(0.1, 6.0);
+        assert!((s[3] - 6.0).abs() < 1e-4 && s.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    #[test]
+    fn cascada_cubre_esfera() {
+        let c = Vec3::new(3.0, 1.0, -2.0);
+        let m = cascade_matrix(c, 10.0, Vec3::new(-0.34, 0.77, 0.55), 50.0, 2048);
+        for d in [Vec3::X, -Vec3::X, Vec3::Z, Vec3::Y * 0.9, -Vec3::Y * 0.9] {
+            let p = m.project_point3(c + d * 9.0);
+            assert!(p.x.abs() <= 1.01 && p.y.abs() <= 1.01 && (0.0..=1.0).contains(&p.z), "{p:?}");
+        }
+        // un caster 30 m hacia el sol queda dentro del rango de profundidad
+        let p = m.project_point3(c + Vec3::new(-0.34, 0.77, 0.55).normalize() * 30.0);
+        assert!((0.0..=1.0).contains(&p.z));
+    }
+
+    #[test]
+    fn frustum_y_esfera() {
+        let pts = frustum_slice(Vec3::ZERO, -Vec3::Z, 1.0, 1.5, 1.0, 10.0);
+        assert!(pts[0].z + 1.0 < 1e-4 && (pts[4].z + 10.0).abs() < 1e-4);
+        let (c, r) = bounding_sphere(&pts);
+        assert!(pts.iter().all(|p| p.distance(c) <= r + 1e-4));
+    }
+
+    #[test]
+    fn banderas_cli() {
+        let mut l = Lighting::default();
+        assert_eq!(l.stages.bits(), 127);
+        l.apply_cli(&["--no-shadow".into(), "--exposure".into(), "0.5".into()]);
+        assert!(!l.stages.shadows && l.exposure == 0.5 && l.stages.bits() == 127 & !8);
+        l.apply_cli(&["--flat".into()]);
+        assert_eq!(l.stages.bits(), 0);
+        l.apply_cli(&["--only-pbr".into()]);
+        assert_eq!(l.stages.bits(), 1);
+    }
+
+    #[test]
+    fn params_emisivo() {
+        let (p, e) = pbr_from_params(&[(0x12d, [1.0, 0.5, 0.25, 0.0]), (0x12e, [2.0, 0.0, 0.0, 0.0]), (0x21, [0.6, 0.0, 0.0, 0.0])]);
+        assert_eq!((p[1], p[2], e[1]), (0.6, 2.0, 0.5));
+        let (p, _) = pbr_from_params(&[]);
+        assert_eq!((p[1], p[2]), (1.0, 1.0));
+    }
+}
