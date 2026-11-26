@@ -5,7 +5,9 @@
 pub mod assets;
 pub mod cubemap;
 pub mod dds;
+pub mod bloom;
 pub mod gltf_scene;
+pub mod lights;
 pub mod map;
 pub mod lighting;
 pub mod png;
@@ -24,7 +26,9 @@ use wgpu::util::DeviceExt;
 
 pub use assets::{Assets, DEFAULT_GAMEDATA};
 pub use wgpu;
+pub use bloom::Post;
 pub use lighting::{Lighting, Stages};
+pub use lights::{FrameOpts, Light, LightType};
 pub use skin::Mat3x4;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -68,6 +72,8 @@ struct Globals {
     sky_h: [f32; 4],
     sky_z: [f32; 4],
     flags: [u32; 4],
+    /// Luces: cantidad, tiles en X, lado del tile, 1 = lista por tile.
+    light_info: [u32; 4],
 }
 
 /// Entorno de una escena: cielo, luz direccional, hemisferio y niebla.
@@ -89,6 +95,41 @@ impl Default for Env {
     fn default() -> Self {
         Env { clear: [0.07, 0.08, 0.10], light_dir: [-0.34063, 0.76604, 0.54511, 1.0], sky: [0.70, 0.74, 0.82], ground: [0.30, 0.27, 0.25], fog_color: [0.0; 3], fog_start: 1e9, fog_end: 2e9, lighting: Lighting::default() }
     }
+}
+
+impl Env {
+    /// Modo noche: luna azulada baja, ambiente casi negro, cielo y niebla oscuros y exposición algo mayor.
+    /// Las luces puntuales/focos pasan a ser la iluminación principal.
+    pub fn night(&mut self) {
+        let mul = |c: &mut [f32; 3], k: [f32; 3]| (0..3).for_each(|i| c[i] *= k[i]);
+        self.clear = [0.015, 0.025, 0.06];
+        self.light_dir[3] *= 0.07;
+        mul(&mut self.lighting.sun_color, [0.45, 0.62, 1.0]);
+        self.lighting.fill_color = [0.05, 0.09, 0.18];
+        self.lighting.ambient_sky = [0.006, 0.012, 0.030];
+        self.lighting.ambient_ground = [0.004, 0.005, 0.008];
+        self.lighting.exposure = (self.lighting.exposure * 1.5).max(0.5);
+        self.lighting.ibl_strength *= 0.15;
+        self.lighting.sky_horizon = [0.025, 0.04, 0.08];
+        self.lighting.sky_zenith = [0.004, 0.008, 0.022];
+        if self.fog_start < 1e8 {
+            self.fog_color = [0.02, 0.035, 0.07];
+        }
+        self.sky = [0.02, 0.03, 0.06];
+        self.ground = [0.01, 0.012, 0.02];
+    }
+}
+
+/// Extras de un fotograma: luces dinámicas y postproceso. `Extras::NONE` = camino LDR original.
+#[derive(Clone, Copy)]
+pub struct Extras<'a> {
+    pub lights: &'a [Light],
+    pub post: Post,
+    /// Repartir las luces por tiles de pantalla (si no, el shader recorre la lista global).
+    pub tiles: bool,
+}
+impl Extras<'_> {
+    pub const NONE: Extras<'static> = Extras { lights: &[], post: Post::OFF, tiles: true };
 }
 
 /// Una instancia de un modelo en la escena: transformación de modelo a mundo.
@@ -222,14 +263,34 @@ pub struct Model {
     pub caster_aabb: Option<(Vec3, Vec3)>,
 }
 
+/// Medidor de tiempo de GPU del fotograma (consultas de marca de tiempo, si el dispositivo las soporta).
+struct GpuTimer {
+    qs: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+}
+
 pub struct Renderer {
+    timer: Option<GpuTimer>,
+    /// Tiempo de GPU (ms) del último `render_scene_ex`, si hay soporte de marcas de tiempo.
+    pub last_gpu_ms: std::cell::Cell<Option<f32>>,
+    /// Medir el tiempo de GPU en cada fotograma (apagado por defecto; tiene un pequeño coste).
+    pub gpu_timing: std::cell::Cell<bool>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Índice = `lista * 3 + mezcla` (lista: triángulos con índices u32; si no, tiras u16 con reinicio).
     pipelines: [wgpu::RenderPipeline; 6],
+    /// Igual que `pipelines` pero con destino `Rgba16Float` (camino HDR con postproceso).
+    pipelines_hdr: [wgpu::RenderPipeline; 6],
     sky_pipeline: wgpu::RenderPipeline,
+    sky_pipeline_hdr: wgpu::RenderPipeline,
+    bloom: bloom::BloomPipes,
     /// Pasada de profundidad: [tiras, listas].
     shadow_pipelines: [wgpu::RenderPipeline; 2],
+    /// Prepasada de profundidad de los opacos (con luces dinámicas): `[hdr][lista]`, sin escritura de color.
+    prepass: [[wgpu::RenderPipeline; 2]; 2],
+    /// Opacos sin escritura de profundidad (tras la prepasada, para que el early-Z descarte lo tapado): `[hdr][lista]`.
+    opaque_nz: [[wgpu::RenderPipeline; 2]; 2],
     globals_bgl: wgpu::BindGroupLayout,
     shadow_bgl: wgpu::BindGroupLayout,
     shadow_sampler: wgpu::Sampler,
@@ -298,10 +359,12 @@ impl Renderer {
         }))
         .ok_or("sin adaptador Vulkan")?;
         let adapter_name = adapter.get_info().name;
+        let ts_all = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let ts_features = if adapter.features().contains(ts_all) { ts_all } else { wgpu::Features::empty() };
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("render"),
-                required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
+                required_features: wgpu::Features::TEXTURE_COMPRESSION_BC | ts_features,
                 required_limits: wgpu::Limits::default(),
                 memory_hints: wgpu::MemoryHints::default(),
             },
@@ -310,7 +373,8 @@ impl Renderer {
         .map_err(|e| format!("request_device: {e}"))?;
 
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[bgl_entry(0, vf, uniform_ty())] });
+        let storage = |binding| bgl_entry(binding, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None });
+        let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[bgl_entry(0, vf, uniform_ty()), storage(1), storage(2), storage(3)] });
         let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
@@ -351,7 +415,7 @@ impl Renderer {
             wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs },
             wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &tattrs },
         ];
-        let mk = |blend: Option<wgpu::BlendState>, depth_write: bool, list: bool| {
+        let mk = |blend: Option<wgpu::BlendState>, depth_write: bool, list: bool, fmt: wgpu::TextureFormat| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: None,
                 layout: Some(&layout),
@@ -365,7 +429,7 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState { format: fmt, blend, write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 primitive: prim_state(list),
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -384,7 +448,10 @@ impl Renderer {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent::OVER,
         };
-        let pipelines = [mk(None, true, false), mk(Some(wgpu::BlendState::ALPHA_BLENDING), false, false), mk(Some(add), false, false), mk(None, true, true), mk(Some(wgpu::BlendState::ALPHA_BLENDING), false, true), mk(Some(add), false, true)];
+        let set = |fmt| [mk(None, true, false, fmt), mk(Some(wgpu::BlendState::ALPHA_BLENDING), false, false, fmt), mk(Some(add), false, false, fmt), mk(None, true, true, fmt), mk(Some(wgpu::BlendState::ALPHA_BLENDING), false, true, fmt), mk(Some(add), false, true, fmt)];
+        let pipelines = set(COLOR_FORMAT);
+        let opaque_nz = [[mk(None, false, false, COLOR_FORMAT), mk(None, false, true, COLOR_FORMAT)], [mk(None, false, false, bloom::HDR_FORMAT), mk(None, false, true, bloom::HDR_FORMAT)]];
+        let pipelines_hdr = set(bloom::HDR_FORMAT);
         // Pasada de profundidad del sol: mismo vértice, alpha-test en `fs_shadow`, sin color, una muestra.
         let mk_shadow = |list: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sombra"),
@@ -404,8 +471,33 @@ impl Renderer {
             cache: None,
         });
         let shadow_pipelines = [mk_shadow(false), mk_shadow(true)];
+        // Prepasada de profundidad (misma muestra que el color): evita sombrear con N luces los fragmentos tapados.
+        // El bias empuja un poco su profundidad para que la pasada de color (LessEqual) nunca la rechace.
+        let mk_pre = |fmt: wgpu::TextureFormat, list: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("prepasada"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &vbufs },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: None, write_mask: wgpu::ColorWrites::empty() })],
+            }),
+            primitive: prim_state(list),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 0.0, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
+            multiview: None,
+            cache: None,
+        });
+        let prepass = [[mk_pre(COLOR_FORMAT, false), mk_pre(COLOR_FORMAT, true)], [mk_pre(bloom::HDR_FORMAT, false), mk_pre(bloom::HDR_FORMAT, true)]];
         // Cielo: triángulo a pantalla completa en el plano lejano, sin escribir profundidad.
-        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mk_sky = |fmt: wgpu::TextureFormat| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("cielo"),
             layout: Some(&sky_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
@@ -413,7 +505,7 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("fs_sky"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::Always, stencil: Default::default(), bias: Default::default() }),
@@ -421,6 +513,8 @@ impl Renderer {
             multiview: None,
             cache: None,
         });
+        let (sky_pipeline, sky_pipeline_hdr) = (mk_sky(COLOR_FORMAT), mk_sky(bloom::HDR_FORMAT));
+        let bloom = bloom::BloomPipes::new(&device, COLOR_FORMAT);
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -482,12 +576,25 @@ impl Renderer {
         );
         let white = wt.create_view(&Default::default());
         let sky_cube = cubemap::sky_gradient_cube(&device, &queue);
+        let timer = (!ts_features.is_empty()).then(|| GpuTimer {
+            qs: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("tiempo"), ty: wgpu::QueryType::Timestamp, count: 2 }),
+            resolve: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
+            read: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+        });
         Ok(Self {
+            timer,
+            last_gpu_ms: Default::default(),
+            gpu_timing: Default::default(),
             device,
             queue,
             pipelines,
+            pipelines_hdr,
             sky_pipeline,
+            sky_pipeline_hdr,
+            bloom,
             shadow_pipelines,
+            prepass,
+            opaque_nz,
             globals_bgl,
             shadow_bgl,
             shadow_sampler,
@@ -725,8 +832,10 @@ impl Renderer {
     }
 
     /// Codifica la escena completa (sombras, cielo, opacos, mezcla) y devuelve el codificador y la textura resuelta.
-    fn encode_scene(&self, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32) -> (wgpu::CommandEncoder, wgpu::Texture) {
+    fn encode_scene(&self, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32, ex: &Extras) -> (wgpu::CommandEncoder, wgpu::Texture) {
         let d = &self.device;
+        let hdr = ex.post.needs_hdr();
+        let scene_format = if hdr { bloom::HDR_FORMAT } else { COLOR_FORMAT };
         let aspect = w as f32 / h as f32;
         let lt = &env.lighting;
         let st = lt.stages;
@@ -750,6 +859,30 @@ impl Renderer {
                 casc_texel[c] = 2.0 * r / lighting::SHADOW_RES as f32;
             }
         }
+        // --- luces dinámicas: registros + reparto por tiles
+        let lights = &ex.lights[..ex.lights.len().min(lights::MAX_LIGHTS)];
+        let mut gpu_lights: Vec<lights::LightGpu> = lights.iter().map(|l| l.to_gpu()).collect();
+        let grid = if ex.tiles && !lights.is_empty() { lights::bin_lights(lights, &vp, w, h) } else { Default::default() };
+        let light_info = [lights.len() as u32, grid.tiles_x, lights::TILE, (ex.tiles && !lights.is_empty()) as u32];
+        if gpu_lights.is_empty() {
+            gpu_lights.push(bytemuck::Zeroable::zeroed());
+        }
+        let ranges: Vec<[u32; 2]> = if grid.ranges.is_empty() { vec![[0, 0]] } else { grid.ranges };
+        let indices: Vec<u32> = if grid.indices.is_empty() { vec![0] } else { grid.indices };
+        let sbuf = |data: &[u8]| d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("luces"), contents: data, usage: wgpu::BufferUsages::STORAGE });
+        let (lbuf, rbuf, ibuf) = (sbuf(bytemuck::cast_slice(&gpu_lights)), sbuf(bytemuck::cast_slice(&ranges)), sbuf(bytemuck::cast_slice(&indices)));
+        let make_gbg = |ub: &wgpu::Buffer| {
+            d.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.globals_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: lbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: rbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: ibuf.as_entire_binding() },
+                ],
+            })
+        };
         let horizon = if fog_on { env.fog_color } else { lt.sky_horizon };
         let globals = Globals {
             viewproj: vp.to_cols_array_2d(),
@@ -770,7 +903,8 @@ impl Renderer {
             amb_ground: [lt.ambient_ground[0], lt.ambient_ground[1], lt.ambient_ground[2], 0.0],
             sky_h: [horizon[0], horizon[1], horizon[2], 0.0],
             sky_z: [lt.sky_zenith[0], lt.sky_zenith[1], lt.sky_zenith[2], 0.0],
-            flags: [Stages { shadows, ..st }.bits(), 0, 0, 0],
+            flags: [Stages { shadows, ..st }.bits(), hdr as u32, 0, 0],
+            light_info,
         };
         // Una paleta por instancia: todas las entradas = matriz de modelo (3x4 fila-mayor).
         let pals: Vec<Option<(wgpu::Buffer, wgpu::BindGroup)>> = insts
@@ -788,7 +922,7 @@ impl Renderer {
         let dist = |i: usize| insts[i].xf.map_or(0.0, |x| x.w_axis.truncate().distance(cam.eye));
         order.sort_by(|&a, &b| dist(b).total_cmp(&dist(a)));
         let gbuf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&globals), usage: wgpu::BufferUsages::UNIFORM });
-        let gbg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.globals_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: gbuf.as_entire_binding() }] });
+        let gbg = make_gbg(&gbuf);
         // Mapa de sombras (array de cascadas) y su bind group (el mudo cuando la etapa está apagada).
         let shadow_tex = shadows.then(|| {
             d.create_texture(&wgpu::TextureDescriptor {
@@ -813,18 +947,26 @@ impl Renderer {
         });
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let tdesc = |format, sc, usage| wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: sc, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] };
-        let msaa = d.create_texture(&tdesc(COLOR_FORMAT, MSAA, wgpu::TextureUsages::RENDER_ATTACHMENT)).create_view(&Default::default());
+        let msaa = d.create_texture(&tdesc(scene_format, MSAA, wgpu::TextureUsages::RENDER_ATTACHMENT)).create_view(&Default::default());
         let depth = d.create_texture(&tdesc(DEPTH_FORMAT, MSAA, wgpu::TextureUsages::RENDER_ATTACHMENT)).create_view(&Default::default());
         let resolve = d.create_texture(&tdesc(COLOR_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING));
-        let rview = resolve.create_view(&Default::default());
+        // camino HDR: la escena se resuelve en `Rgba16Float` y el postproceso escribe en `resolve`
+        let hdr_resolve = hdr.then(|| d.create_texture(&tdesc(scene_format, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)));
+        let rview = hdr_resolve.as_ref().unwrap_or(&resolve).create_view(&Default::default());
+        let use_pre = hdr || !lights.is_empty();
+        let (pipes, sky_pipe) = if hdr { (&self.pipelines_hdr, &self.sky_pipeline_hdr) } else { (&self.pipelines, &self.sky_pipeline) };
         let mut enc = d.create_command_encoder(&Default::default());
+        let timer = self.timer.as_ref().filter(|_| self.gpu_timing.get());
+        if let Some(t) = timer {
+            enc.write_timestamp(&t.qs, 0);
+        }
         // --- pasadas de sombra: una por cascada, con globals propios (viewproj = matriz de la luz)
         if let Some(t) = &shadow_tex {
             for c in 0..lighting::CASCADES {
                 let mut gl = globals;
                 gl.viewproj = casc_vp[c].to_cols_array_2d();
                 let buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&gl), usage: wgpu::BufferUsages::UNIFORM });
-                let bg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.globals_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }] });
+                let bg = make_gbg(&buf);
                 let view = t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: c as u32, array_layer_count: Some(1), ..Default::default() });
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("cascada"),
@@ -871,15 +1013,36 @@ impl Renderer {
                 ..Default::default()
             });
             if st.sky {
-                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_pipeline(sky_pipe);
                 pass.set_bind_group(0, &gbg, &[]);
                 pass.draw(0..3, 0..1);
+            }
+            // prepasada de profundidad de los opacos (solo con luces: el coste por fragmento es alto)
+            if use_pre {
+                pass.set_bind_group(0, &gbg, &[]);
+                for list in [false, true] {
+                    pass.set_pipeline(&self.prepass[hdr as usize][list as usize]);
+                    for &ii in order.iter().rev() {
+                        for dm in insts[ii].model.draws.iter().filter(|x| x.blend == Blend::Opaque && x.list == list) {
+                            pass.set_bind_group(1, &dm.mat_bg, &[]);
+                            pass.set_bind_group(2, pals[ii].as_ref().map_or(&dm.pal_bg, |p| &p.1), &[]);
+                            pass.set_vertex_buffer(0, dm.vb.slice(..));
+                            pass.set_vertex_buffer(1, dm.tb.slice(..));
+                            pass.set_index_buffer(dm.ib.slice(..), if list { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 });
+                            pass.draw_indexed(0..dm.icount, 0, 0..1);
+                        }
+                    }
+                }
             }
             pass.set_bind_group(0, &gbg, &[]);
             pass.set_bind_group(3, &sbg, &[]);
             for mode in [Blend::Opaque, Blend::Alpha, Blend::Additive] {
                 for list in [false, true] {
-                    pass.set_pipeline(&self.pipelines[list as usize * 3 + mode as usize]);
+                    if use_pre && mode == Blend::Opaque {
+                        pass.set_pipeline(&self.opaque_nz[hdr as usize][list as usize]);
+                    } else {
+                        pass.set_pipeline(&pipes[list as usize * 3 + mode as usize]);
+                    }
                     for &ii in &order {
                         for dm in insts[ii].model.draws.iter().filter(|x| x.blend == mode && x.list == list) {
                             pass.set_bind_group(1, &dm.mat_bg, &[]);
@@ -893,14 +1056,28 @@ impl Renderer {
                 }
             }
         }
+        if hdr_resolve.is_some() {
+            let out = resolve.create_view(&Default::default());
+            self.bloom.encode(d, &mut enc, &rview, &self.black, &out, &ex.post, st.tonemap, (w, h));
+        }
+        if let Some(t) = timer {
+            enc.write_timestamp(&t.qs, 1);
+            enc.resolve_query_set(&t.qs, 0..2, &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 16);
+        }
         (enc, resolve)
     }
 
     /// Dibuja varias instancias (cada una con su matriz de modelo) con el entorno `env`.
     /// Opacas primero, luego mezcla alfa de atrás adelante y aditivas. Devuelve RGBA8 (sRGB) de `w`x`h`.
     pub fn render_scene(&self, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
+        self.render_scene_ex(insts, env, cam, w, h, &Extras::NONE)
+    }
+
+    /// Como [`Renderer::render_scene`] con luces dinámicas y postproceso (bloom, gradación).
+    pub fn render_scene_ex(&self, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32, ex: &Extras) -> Vec<u8> {
         let d = &self.device;
-        let (mut enc, resolve) = self.encode_scene(insts, env, cam, w, h);
+        let (mut enc, resolve) = self.encode_scene(insts, env, cam, w, h, ex);
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let row = w * 4;
         let padded = row.div_ceil(256) * 256;
@@ -915,6 +1092,14 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, |r| r.expect("map_async"));
         d.poll(wgpu::Maintain::Wait);
         let data = slice.get_mapped_range();
+        if let Some(t) = self.timer.as_ref().filter(|_| self.gpu_timing.get()) {
+            let s = t.read.slice(..);
+            s.map_async(wgpu::MapMode::Read, |r| r.expect("map_async"));
+            d.poll(wgpu::Maintain::Wait);
+            let ticks: [u64; 2] = bytemuck::pod_read_unaligned(&s.get_mapped_range()[..16]);
+            t.read.unmap();
+            self.last_gpu_ms.set(Some(ticks[1].saturating_sub(ticks[0]) as f32 * self.queue.get_timestamp_period() / 1e6));
+        }
         let mut img = Vec::with_capacity((row * h) as usize);
         for r in 0..h as usize {
             img.extend_from_slice(&data[r * padded as usize..r * padded as usize + row as usize]);

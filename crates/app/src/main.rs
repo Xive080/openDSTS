@@ -1,6 +1,8 @@
 //! Uso: app <mapa.dmap> [--headless | --window] [--screenshot out.png] [--frames N] [--script "w@0-2;space@2.5-2.6"] [--size AxB] [--gamedata dir]
 //!   Sin --screenshot ni --headless abre una ventana (WASD mover, ratón cámara, Espacio salto, Esc salir,
-//!   F1 sombras, F2 niebla, F3 cámara libre: WASD vuela, Espacio sube, Shift baja).
+//!   F1 sombras, F2 niebla, F3 cámara libre: WASD vuela, Espacio sube, Shift baja, F4 bloom, F5 modo noche, F6 luces).
+//!   Luces/postproceso por línea de órdenes: --night --no-lights --no-tiles --lights N --no-bloom --bloom x --exposure x
+//!   --saturation x --contrast x --tint r,g,b (ver `render::FrameOpts`).
 //!   --headless: sin ventana; simula N fotogramas (60 Hz, por defecto 300), imprime la posición cada medio segundo
 //!   y los triggers, y guarda --screenshot (render fuera de pantalla). --window con --screenshot/--frames abre la ventana,
 //!   corre N fotogramas, guarda la captura y sale. Sin mando (gilrs no incluido).
@@ -10,7 +12,7 @@ use app::game::{Game, Input};
 use app::script::Script;
 use glam::{Mat4, Vec3};
 use render::map::{self, MapScene};
-use render::{assets::Assets, png::encode_png, proc::MeshBuilder, Env, Instance, Model, ProcMaterial, Renderer, DEFAULT_GAMEDATA};
+use render::{assets::Assets, png::encode_png, proc::MeshBuilder, Env, Extras, FrameOpts, Instance, Light, Model, Post, ProcMaterial, Renderer, DEFAULT_GAMEDATA};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -33,6 +35,7 @@ struct Cfg {
     size: (u32, u32),
     gamedata: String,
     bench: Option<u32>,
+    args: Vec<String>,
 }
 
 /// Todo lo que no depende de la ventana: mapa, personaje y estado de F1/F2.
@@ -41,6 +44,12 @@ struct Session {
     player: Model,
     game: Game,
     env: Env,
+    /// Entorno de día guardado mientras el modo noche está activo.
+    day_env: Option<Env>,
+    lights: Vec<Light>,
+    lights_on: bool,
+    post: Post,
+    tiles: bool,
     fog: (f32, f32),
     t: f32,
     held: Input,
@@ -68,7 +77,16 @@ fn make_session(r: &mut Renderer, cfg: &Cfg) -> Result<Session, String> {
     let mut assets = Assets::open_gamedata(&cfg.gamedata).map_err(|e| format!("gamedata: {e}"))?;
     let base = std::path::Path::new(&cfg.map).parent().unwrap_or(std::path::Path::new("."));
     let t0 = Instant::now();
-    let map = map::load_map(r, &mut assets, &world, base);
+    let mut map = map::load_map(r, &mut assets, &world, base);
+    let opts = FrameOpts::from_cli(&cfg.args);
+    let mut day_env = None;
+    if opts.night {
+        day_env = Some(map.env);
+        map.env.night();
+    }
+    map.env.lighting.apply_cli(&cfg.args);
+    let lights = opts.collect(&map.lights, 40.0, |x, z| map.ground(x, z));
+    println!("{} luces dinámicas, bloom {}", lights.len(), if opts.post.bloom { "on" } else { "off" });
     for w in &map.warnings {
         println!("AVISO: {w}");
     }
@@ -85,7 +103,7 @@ fn make_session(r: &mut Renderer, cfg: &Cfg) -> Result<Session, String> {
     let game = Game::new(mesh, map.triggers.clone(), spawn, yaw);
     let player = player_model(r, &mut assets);
     let env = map.env;
-    Ok(Session { fog: (env.fog_start, env.fog_end), env, map, player, game, t: 0.0, held: Input::default(), frame: 0 })
+    Ok(Session { fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, post: opts.post, tiles: opts.tiles, map, player, game, t: 0.0, held: Input::default(), frame: 0 })
 }
 
 impl Session {
@@ -96,8 +114,32 @@ impl Session {
         }
         v
     }
+    fn extras(&self) -> Extras<'_> {
+        Extras { lights: if self.lights_on { &self.lights } else { &[] }, post: self.post, tiles: self.tiles }
+    }
     fn press(&mut self, key: &str) {
         match key {
+            "f4" => {
+                self.post.bloom ^= true;
+                if self.post.bloom && self.post.intensity <= 0.0 {
+                    self.post.intensity = Post::default().intensity;
+                }
+                println!("bloom: {}", self.post.bloom);
+            }
+            "f5" => {
+                match self.day_env.take() {
+                    Some(d) => self.env = d,
+                    None => {
+                        self.day_env = Some(self.env);
+                        self.env.night();
+                    }
+                }
+                println!("noche: {}", self.day_env.is_some());
+            }
+            "f6" => {
+                self.lights_on ^= true;
+                println!("luces: {}", self.lights_on);
+            }
             "f1" => {
                 self.env.lighting.stages.shadows ^= true;
                 println!("sombras: {}", self.env.lighting.stages.shadows);
@@ -125,14 +167,18 @@ impl Session {
     }
     /// Mide `n` fotogramas fuera de pantalla (incluye la lectura a CPU).
     fn screenshot_timing(&self, r: &Renderer, (w, h): (u32, u32), n: u32) {
+        r.gpu_timing.set(true);
         let t = Instant::now();
+        let mut gpu = 0.0;
         for _ in 0..n {
-            r.render_scene(&self.instances(), &self.env, &self.game.camera(), w, h);
+            r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &self.extras());
+            gpu += r.last_gpu_ms.get().unwrap_or(0.0);
         }
-        println!("bench: {n} fotogramas {w}x{h}: {:.1} ms/fotograma", t.elapsed().as_secs_f32() * 1000.0 / n as f32);
+        println!("bench: {n} fotogramas {w}x{h}: {:.1} ms/fotograma (CPU+lectura), GPU {:.2} ms/fotograma", t.elapsed().as_secs_f32() * 1000.0 / n as f32, gpu / n as f32);
+        r.gpu_timing.set(false);
     }
     fn screenshot(&self, r: &Renderer, path: &str, (w, h): (u32, u32)) {
-        let img = r.render_scene(&self.instances(), &self.env, &self.game.camera(), w, h);
+        let img = r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &self.extras());
         std::fs::write(path, encode_png(w, h, &img)).unwrap();
         println!("captura escrita: {path} ({w}x{h})");
     }
@@ -259,7 +305,7 @@ impl State {
         };
         self.s.step(dt, inp);
         let (w, h) = (self.cfg_surf.width, self.cfg_surf.height);
-        let ok = self.r.render_to_surface(&self.surface, &self.presenter, &self.s.instances(), &self.s.env, &self.s.game.camera(), w, h);
+        let ok = self.r.render_to_surface(&self.surface, &self.presenter, &self.s.instances(), &self.s.env, &self.s.game.camera(), w, h, &self.s.extras());
         if !ok {
             let size = self.window.inner_size();
             self.cfg_surf = self.r.configure_surface(&self.surface, size.width, size.height);
@@ -318,6 +364,9 @@ impl ApplicationHandler for App {
                     KeyCode::F1 if down && !event.repeat => st.s.press("f1"),
                     KeyCode::F2 if down && !event.repeat => st.s.press("f2"),
                     KeyCode::F3 if down && !event.repeat => st.s.press("f3"),
+                    KeyCode::F4 if down && !event.repeat => st.s.press("f4"),
+                    KeyCode::F5 if down && !event.repeat => st.s.press("f5"),
+                    KeyCode::F6 if down && !event.repeat => st.s.press("f6"),
                     _ => {}
                 }
             }
@@ -355,7 +404,7 @@ fn main() {
         eprintln!("--script: {e}");
         std::process::exit(2)
     });
-    let cfg = Cfg { map, screenshot: opt(&a, "--screenshot"), frames: opt(&a, "--frames").map(|s| s.parse().expect("--frames N")), script, size, gamedata: opt(&a, "--gamedata").unwrap_or(DEFAULT_GAMEDATA.into()), bench: opt(&a, "--bench").map(|s| s.parse().expect("--bench N")) };
+    let cfg = Cfg { map, screenshot: opt(&a, "--screenshot"), frames: opt(&a, "--frames").map(|s| s.parse().expect("--frames N")), script, size, gamedata: opt(&a, "--gamedata").unwrap_or(DEFAULT_GAMEDATA.into()), bench: opt(&a, "--bench").map(|s| s.parse().expect("--bench N")), args: a.clone() };
     let want_window = a.iter().any(|x| x == "--window") || !(a.iter().any(|x| x == "--headless") || cfg.screenshot.is_some());
     if !want_window {
         return headless(cfg);

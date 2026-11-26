@@ -1,0 +1,171 @@
+dmap 1
+name claro_blender
+camera 0 46 50 42 2 0 -3
+sky 0.16 0.24 0.17
+fog 0.5 0.6 0.55 70 160 0.003
+sun 0.45 0.85 0.35 0.9
+ambient 0.62 0.68 0.76 0.34 0.32 0.26
+
+entity terrain_01 custom proc:terrain
+  prop args 46 250 7 0.55 3.5 grass_01_c soil_01_c sandbag_01_c
+
+entity plateau_01 custom proc:plateau
+  prop args 4 -70 70 -26 6 4
+
+entity pond_01 custom proc:pond
+  prop args 22 -9 9 6.5 1.6 -0.25
+
+entity path_01 custom proc:path
+  prop args 3.2 3 26 5 18 1 11 -3 5.5 6 3 13 -2 12 -8
+
+entity patch_01 custom proc:patch
+  prop args -15 8 3.5
+
+entity patch_02 custom proc:patch
+  prop args 8 24 3
+
+entity patch_03 custom proc:patch
+  prop args 24 4 2.5
+
+entity keepout_01 custom proc:keepout
+  prop args 0 -3 11
+
+entity keepout_02 custom proc:keepout
+  prop args -17 5 6
+
+entity keepout_03 custom proc:keepout
+  prop args 4 18 6
+
+entity roca_01 model game:d07cliff01a.geom
+  pos 10 0 -28
+  rot 0 0.08715574 0 0.9961947
+  scale 1.6 1.6 1.6
+  prop snap ground
+
+entity roca_02 model game:d07cliff01b.geom
+  pos 15 0 -29
+  rot 0 0.9848077 0 -0.1736482
+  scale 1.76 1.76 1.76
+  prop snap ground
+
+entity roca_03 model game:d07cliff01c.geom
+  pos 20 0 -30
+  rot 0 0.34202012 0 0.9396926
+  scale 1.92 1.92 1.92
+  prop snap ground
+
+entity roca_04 model game:d07cliff01a.geom
+  pos 25 0 -28
+  rot 0 0.86602545 0 0.49999997
+  scale 1.76 1.76 1.76
+  prop snap ground
+
+entity roca_05 model game:d07cliff01b.geom
+  pos 30 0 -29
+  rot 0 0.50000006 0 -0.8660254
+  scale 1.92 1.92 1.92
+  prop snap ground
+
+entity roca_06 model game:d07cliff01g.geom
+  pos 35 0 -28
+  rot 0 0.9659258 0 0.25881907
+  scale 1.76 1.76 1.76
+  prop snap ground
+
+entity roca_07 model game:d07cliff01e.geom
+  pos 40 0 -29
+  rot 0 0.17364818 0 0.9848077
+  scale 1.92 1.92 1.92
+  prop snap ground
+
+entity roca_08 model game:d07cliff01d.geom
+  pos 45 0 -28
+  rot 0 0.57357645 0 0.81915206
+  scale 1.6 1.6 1.6
+  prop snap ground
+
+entity roca_09 model game:d07cliff01c.geom
+  pos 8 0 -22
+  rot 0 0.42261827 0 0.90630776
+  scale 1.12 1.12 1.12
+  prop snap ground
+
+entity scatter_01 custom proc:scatter
+  prop args treel01.geom -40 -40 -19 28 110 1 0.5 0.75
+
+entity scatter_02 custom proc:scatter
+  prop args treel03.geom -40 -40 -19 28 30 2 0.5 0.7
+
+entity scatter_03 custom proc:scatter
+  prop args treel01.geom -19 20 46 42 90 3 0.5 0.75
+
+entity scatter_04 custom proc:scatter
+  prop args treel01.geom -40 -44 5 -30 40 4 0.5 0.7
+
+entity poste_cabana model ../models/lampara.glb
+  pos -5 0 1.2
+  prop snap ground
+  prop collide none
+
+entity poste_cabana2 model ../models/lampara.glb
+  pos -15.3 0 7.2
+  prop snap ground
+  prop collide none
+
+entity poste_arco model ../models/lampara.glb
+  pos 5.2 0 2.6
+  prop snap ground
+  prop collide none
+
+entity lampara_estanque light point
+  pos 14.5 1.6 -4
+  color 0.35 0.75 0.7
+  intensity 9
+  radius 10
+
+entity foco_sendero light spot
+  pos 9 6.5 5.5
+  color 1 0.93 0.8
+  intensity 70
+  radius 20
+  angle 32
+  prop dir -3 -6 -2.5
+  prop inner 18
+
+# --- casas modeladas en Blender (tools/blender/make_houses.py -> ../models/*.glb) en lugar de las cajas proc:
+# origen del modelo = centro de la planta, en el suelo; el frente (puerta) mira a +Z
+entity cabana_pequena model ../models/cabana_pequena.glb
+  pos -6.5 0 -2
+  prop snap ground
+
+entity cabana_ancha model ../models/cabana_ancha.glb
+  pos 3 0 -4
+  prop snap ground
+
+entity caseta_solar model ../models/caseta_solar.glb
+  pos -17 0 4
+  prop snap ground
+
+entity losa_01 model ../models/losa_hex.glb
+  pos 7 0 15
+  prop snap ground
+
+entity losa_02 model ../models/losa_hex.glb
+  pos 12.2 0 15
+  prop snap ground
+
+entity losa_03 model ../models/losa_hex.glb
+  pos 7 0 20.2
+  prop snap ground
+
+entity tablon_01 model ../models/tablon.glb
+  pos 12.5 -0.12 -9.5
+  rot 0 0.17364818 0 0.9848077
+
+entity tablon_02 model ../models/tablon.glb
+  pos 14.3 -0.12 -11.3
+  rot 0 0.5 0 0.8660254
+
+entity tablon_03 model ../models/tablon.glb
+  pos 16.6 -0.12 -12.5
+  rot 0 0.57357645 0 0.81915206

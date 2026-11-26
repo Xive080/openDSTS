@@ -14,8 +14,12 @@
 //! * `custom proc:scatter`: args `modelo x0 z0 x1 z1 cantidad semilla escala_min escala_max` (expande con `scene::expand_scatter`,
 //!   respeta los `keepout`). Sin colisión.
 //! * `spawn`, `trigger`, `collider box|sphere|mesh`: datos de juego (no se dibujan).
-//! * `light`: las luces puntuales/foco NO se implementan (aviso); solo valen el `sun` y el `ambient` del entorno.
-//! * Entorno: `sky`->color de fondo, `fog` (near/far; la densidad se ignora), `sun` (dirección, intensidad; el color
+//! * `light point|spot`: luces dinámicas (`MapScene::lights`). `color`, `intensity` (radiancia a 1 m; el sol ronda 4),
+//!   `radius` (alcance con ventana suave), y en foco `angle` (semiángulo exterior, grados), prop `inner` (semiángulo
+//!   interior, por defecto 0.75 x exterior) y la dirección: prop `dir x y z` (mundo) o, si no, el eje -Z local de la
+//!   entidad (como Blender/glTF). Los nodos glTF `Light_*` con extras `color` [r,g,b], `intensity`, `radius` (y `angle`
+//!   para un foco, que apunta a -Z del nodo) también crean luces.
+//! * Entorno: `sky`->color de fondo, `fog` (near/far y densidad exponencial opcional), `sun` (dirección, intensidad; el color
 //!   multiplica el sol HDR), `ambient`->hemisferio. La rotación/escala de padres se componen con `World::world_matrix`.
 //!
 //! Los ejes son los de glTF y los de `claro`: Y arriba, mano derecha, metros; no se convierte nada.
@@ -24,7 +28,7 @@ use crate::gltf_scene::{self, GltfInstance, GltfOptions};
 use crate::proc::strip_to_tris;
 use crate::scene::{self, CamDesc, Item, PrimKind};
 use crate::terrain::{Plateau, Pond, Terrain};
-use crate::{assets::Assets, Blend, Env, Instance, Model, ProcMaterial, Renderer};
+use crate::{assets::Assets, Blend, Env, Instance, Light, Model, ProcMaterial, Renderer};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::path::Path;
@@ -67,6 +71,8 @@ pub struct MapScene {
     pub terrain: Option<Terrain>,
     pub spawns: Vec<MapSpawn>,
     pub triggers: Vec<MapTrigger>,
+    /// Luces puntuales y focos (entidades `light` y nodos glTF `Light_*`).
+    pub lights: Vec<Light>,
     /// Triángulos de colisión en mundo (terreno + primitivas + modelos/colliders marcados).
     pub col_positions: Vec<[f32; 3]>,
     pub col_indices: Vec<u32>,
@@ -176,8 +182,10 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
         env.fog_color = g3(f.color).to_array();
         env.fog_start = f.near;
         env.fog_end = f.far;
-        if f.density != 0.0 {
-            warnings.push("fog: la densidad exponencial del .dmap se ignora".into());
+        if f.density > 0.0 {
+            // niebla exponencial uniforme (sin caída con la altura) en lugar de la de altura por defecto
+            env.lighting.height_density = f.density;
+            env.lighting.height_falloff = 0.0;
         }
     }
     if let Some(s) = &w.env.sun {
@@ -269,7 +277,7 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
     let mut game_cache: HashMap<String, Option<usize>> = HashMap::new();
     let mut gltf_cache: HashMap<String, Option<(usize, Vec<GltfInstance>, gltf::Scene)>> = HashMap::new();
     let (mut spawns, mut triggers) = (Vec::new(), Vec::new());
-    let mut n_lights = 0;
+    let mut lights: Vec<Light> = Vec::new();
     // la matriz de mundo de la entidad; `snap ground` sustituye la Y del origen por la altura del terreno
     let place = |e: &world::Entity| -> Mat4 {
         let mut m = gm(&w.world_matrix(&e.name).unwrap_or(e.local_matrix()));
@@ -321,8 +329,17 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
                         let f = nm.transform_vector3(Vec3::Z);
                         spawns.push(MapSpawn { name: format!("{}/{}", e.name, n.name), pos: nm.w_axis.truncate(), yaw: f.x.atan2(f.z) });
                     }
-                    if sc.nodes.iter().any(|n| n.name.starts_with("Light_")) {
-                        n_lights += 1;
+                    for n in sc.nodes.iter().filter(|n| n.name.starts_with("Light_")) {
+                        let nm = m * Mat4::from_cols_array_2d(&n.world);
+                        let ex = n.extras.as_ref();
+                        let num = |k: &str, d: f32| ex.and_then(|v| v.get(k)).and_then(|x| x.as_f64()).map_or(d, |x| x as f32);
+                        let col = ex.and_then(|v| v.get("color")).and_then(|c| c.as_array()).map_or(Vec3::ONE, |c| {
+                            let g = |i: usize| c.get(i).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                            Vec3::new(g(0), g(1), g(2))
+                        });
+                        let (pos, radius, intensity) = (nm.w_axis.truncate(), num("radius", 10.0), num("intensity", 1.0));
+                        let angle = num("angle", 0.0);
+                        lights.push(if angle > 0.0 { Light::spot(pos, nm.transform_vector3(-Vec3::Z), col, intensity, radius, num("inner", angle * 0.75), angle) } else { Light::point(pos, col, intensity, radius) });
                     }
                 }
             }
@@ -388,7 +405,22 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
                     warnings.push(format!("{}: `{tag}` no soportado; se ignora", e.name));
                 }
             }
-            Kind::Light { .. } => n_lights += 1,
+            Kind::Light { kind, color, intensity, radius, angle } => {
+                let m = place(e);
+                let pos = m.w_axis.truncate();
+                let col = g3(*color);
+                lights.push(match kind {
+                    world::LightKind::Point => Light::point(pos, col, *intensity, *radius),
+                    world::LightKind::Spot => {
+                        let dir = match nums(&e.prop("dir").unwrap_or("").split_whitespace().collect::<Vec<_>>()) {
+                            Ok(v) if v.len() == 3 => Vec3::new(v[0], v[1], v[2]),
+                            _ => m.transform_vector3(-Vec3::Z),
+                        };
+                        let inner = e.prop("inner").and_then(|s| s.parse().ok()).unwrap_or(angle * 0.75);
+                        Light::spot(pos, dir, col, *intensity, *radius, inner, *angle)
+                    }
+                });
+            }
             Kind::Spawn => {
                 let m = place(e);
                 let f = m.transform_vector3(Vec3::Z);
@@ -413,10 +445,7 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
         }
     }
     r.skip_untextured = skip_prev;
-    if n_lights > 0 {
-        warnings.push(format!("{n_lights} luz/luces puntuales o foco: no implementadas (solo el sol y el ambiente del entorno)"));
-    }
-    MapScene { name: w.name.clone(), env, camera, models, instances, terrain, spawns, triggers, col_positions: col.pos, col_indices: col.idx, warnings }
+    MapScene { name: w.name.clone(), env, camera, models, instances, terrain, spawns, triggers, lights, col_positions: col.pos, col_indices: col.idx, warnings }
 }
 
 #[cfg(test)]
@@ -428,6 +457,21 @@ mod tests {
         let (p, i) = box_triangles(Vec3::new(1.0, 2.0, 3.0), Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)));
         assert_eq!((p.len(), i.len()), (8, 36));
         assert!(p.iter().all(|v| v[0] >= 9.0 && v[0] <= 11.0 && v[1].abs() <= 2.0));
+    }
+
+    #[test]
+    fn luces_del_dmap() {
+        let w = World::parse("dmap 1\nname t\nfog 0.5 0.5 0.5 10 50 0.02\n\nentity l light point\n  pos 1 2 3\n  color 1 0.5 0.25\n  intensity 7\n  radius 5\n\nentity f light spot\n  prop dir 0 0 -2\n  angle 30\n  prop inner 10\n").unwrap();
+        let mut r = match Renderer::new() {
+            Ok(r) => r,
+            Err(_) => return, // sin GPU (CI)
+        };
+        let mut a = Assets::open_gamedata("/nonexistent").unwrap();
+        let m = load_map(&mut r, &mut a, &w, Path::new("."));
+        assert_eq!(m.lights.len(), 2);
+        assert_eq!((m.lights[0].pos, m.lights[0].intensity, m.lights[0].radius), (Vec3::new(1.0, 2.0, 3.0), 7.0, 5.0));
+        assert_eq!((m.lights[1].dir, m.lights[1].inner_deg, m.lights[1].outer_deg), (-Vec3::Z, 10.0, 30.0));
+        assert_eq!((m.env.lighting.height_density, m.env.lighting.height_falloff), (0.02, 0.0));
     }
 
     #[test]

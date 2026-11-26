@@ -1,7 +1,8 @@
 //! Uso: render_map <mapa.dmap> [salida.png] [--cam yaw,pitch,dist,fov,tx,ty,tz] [--yaw g] [--pitch g] [--dist m] [--fov g] [--size AxB] [--gamedata dir]
 //!   Etapas de iluminación: [--flat] [--only-pbr] [--no-pbr] [--no-light] [--no-ibl] [--no-shadow] [--no-fog] [--no-sky] [--no-tonemap] [--exposure x]
+//!   Luces y postproceso: [--night] [--no-lights] [--no-tiles] [--lights N] [--lamp x,y,z,int,radio] [--no-bloom] [--bloom x] [--bloom-threshold x] [--saturation x] [--contrast x] [--tint r,g,b]
 //! Carga un .dmap completo (glTF, modelos del juego, primitivas `proc:*`, terreno) y lo renderiza a PNG. Ver `render::map`.
-use render::{assets::Assets, map, png::encode_png, Renderer, DEFAULT_GAMEDATA};
+use render::{assets::Assets, map, png::encode_png, Extras, FrameOpts, Renderer, DEFAULT_GAMEDATA};
 
 fn opt(a: &[String], k: &str) -> Option<String> {
     a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned()
@@ -22,6 +23,10 @@ fn main() {
     println!("GPU: {}", r.adapter_name);
     let base = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
     let mut map = map::load_map(&mut r, &mut assets, &world, base);
+    let opts = FrameOpts::from_cli(&a);
+    if opts.night {
+        map.env.night();
+    }
     map.env.lighting.apply_cli(&a);
     for m in &map.warnings {
         println!("AVISO: {m}");
@@ -37,7 +42,9 @@ fn main() {
     map.camera.dist = f("--dist", map.camera.dist);
     map.camera.fov = f("--fov", map.camera.fov);
     println!("{} instancias, {} modelos, {} triángulos de colisión, {} spawns, {} triggers", map.instances.len(), map.models.len(), map.col_indices.len() / 3, map.spawns.len(), map.triggers.len());
-    let img = r.render_scene(&map.render_instances(), &map.env, &map.camera(), w, h);
+    let lights = opts.collect(&map.lights, 40.0, |x, z| map.ground(x, z));
+    println!("{} luces, bloom {}", lights.len(), if opts.post.bloom { format!("{:.2}", opts.post.intensity) } else { "off".into() });
+    let img = r.render_scene_ex(&map.render_instances(), &map.env, &map.camera(), w, h, &Extras { lights: &lights, post: opts.post, tiles: opts.tiles });
     std::fs::write(&out, encode_png(w, h, &img)).unwrap();
     println!("escrito {out}");
 }

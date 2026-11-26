@@ -1,7 +1,8 @@
 //! Uso: render_gltf <archivo.glb|.gltf> [salida.png] [--yaw g] [--pitch g] [--size AxB] [--show-col] [--target x,y,z --dist m]
 //!   Etapas de iluminación: [--flat] [--only-pbr] [--no-pbr] [--no-light] [--no-ibl] [--no-shadow] [--no-fog] [--no-sky] [--no-tonemap] [--exposure x]
+//!   Luces y postproceso: [--night] [--no-lights] [--lamp x,y,z,int,radio]... [--spot ...] [--no-bloom] [--bloom x] [--saturation x] [--contrast x] [--tint r,g,b]
 //! Carga un glTF (p. ej. exportado de Blender; ver docs/BLENDER.md), lo dibuja con el PBR del motor y guarda un PNG.
-use render::{png::encode_png, Camera, Env, Renderer};
+use render::{png::encode_png, Camera, Env, Extras, FrameOpts, Renderer};
 use glam::Mat4;
 
 fn opt(a: &[String], k: &str) -> Option<String> {
@@ -38,8 +39,14 @@ fn main() {
         cam.near = 0.1;
         cam.far = d * 20.0 + 100.0;
     }
-    let env = Env { clear: [0.42, 0.55, 0.72], lighting: r.lighting, ..Env::default() };
-    let img = r.render_scene(&model.render_instances(Mat4::IDENTITY), &env, &cam, w, h);
+    let mut env = Env { clear: [0.42, 0.55, 0.72], lighting: r.lighting, ..Env::default() };
+    let opts = FrameOpts::from_cli(&a);
+    if opts.night {
+        env.night();
+    }
+    env.lighting.apply_cli(&a);
+    let lights = opts.collect(&[], (hi - lo).length() * 0.5, |_, _| lo.y);
+    let img = r.render_scene_ex(&model.render_instances(Mat4::IDENTITY), &env, &cam, w, h, &Extras { lights: &lights, post: opts.post, tiles: opts.tiles });
     std::fs::write(&out, encode_png(w, h, &img)).unwrap();
     println!("escrito {out}");
 }

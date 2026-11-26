@@ -135,13 +135,21 @@ impl Lighting {
 
 /// ¿Es una bandera booleana de línea de órdenes (sin valor a continuación)?
 pub fn is_bool_flag(a: &str) -> bool {
-    matches!(a, "--outlines" | "--flat" | "--only-pbr" | "--no-pbr" | "--no-light" | "--no-ibl" | "--no-shadow" | "--no-fog" | "--no-sky" | "--no-tonemap")
+    matches!(a, "--outlines" | "--flat" | "--only-pbr" | "--no-pbr" | "--no-light" | "--no-ibl" | "--no-shadow" | "--no-fog" | "--no-sky" | "--no-tonemap" | "--no-bloom" | "--no-lights" | "--no-tiles" | "--night")
 }
 
 /// Curva filmic de Narkowicz (aproximación de ACES) para un canal lineal ya multiplicado por la exposición.
 pub fn filmic(x: f32) -> f32 {
     let x = x.max(0.0);
     ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+}
+
+/// Inversa de [`filmic`] (la usa el shader para pasar colores "de pantalla" —cielo, niebla— al espacio previo al
+/// tonemap del camino HDR). La entrada se limita a `[0, 0.995]`.
+pub fn inv_filmic(y: f32) -> f32 {
+    let y = y.clamp(0.0, 0.995);
+    let (a, b, c) = (2.43 * y - 2.51, 0.59 * y - 0.03, 0.14 * y);
+    (-b - (b * b - 4.0 * a * c).sqrt()) / (2.0 * a)
 }
 
 /// Divisiones de cascada (distancia de vista, m) proporcionales a las del juego y limitadas por el plano lejano.
@@ -267,6 +275,15 @@ mod tests {
         }
         assert!(filmic(100.0) > 0.99);
         assert!((filmic(0.18) - 0.267).abs() < 0.02);
+    }
+
+    #[test]
+    fn inv_filmic_es_inversa() {
+        for i in 0..=19 {
+            let y = i as f32 * 0.05;
+            assert!((filmic(inv_filmic(y)) - y).abs() < 2e-3, "{y}");
+        }
+        assert!(inv_filmic(2.0) > 5.0);
     }
 
     #[test]

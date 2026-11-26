@@ -1,7 +1,7 @@
 //! Presentación en una ventana (superficie wgpu): la escena se dibuja fuera de pantalla (`Rgba8UnormSrgb`) y se
 //! copia con un triángulo a pantalla completa al formato que tenga la superficie (suele ser `Bgra8UnormSrgb`).
 
-use crate::{Camera, Env, Instance, Renderer};
+use crate::{Camera, Env, Extras, Instance, Renderer};
 
 /// Pipeline de copia a un formato de superficie concreto.
 pub struct Presenter {
@@ -71,13 +71,13 @@ impl Renderer {
     }
 
     /// Dibuja la escena y la presenta en la superficie. Devuelve `false` si hay que reconfigurar (superficie perdida/desactualizada).
-    pub fn render_to_surface(&self, surface: &wgpu::Surface, p: &Presenter, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32) -> bool {
+    pub fn render_to_surface(&self, surface: &wgpu::Surface, p: &Presenter, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32, ex: &Extras) -> bool {
         let frame = match surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Timeout) => return true,
             Err(_) => return false,
         };
-        let (mut enc, resolve) = self.encode_scene(insts, env, cam, w, h);
+        let (mut enc, resolve) = self.encode_scene(insts, env, cam, w, h, ex);
         let src = resolve.create_view(&Default::default());
         let view = frame.texture.create_view(&Default::default());
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {

@@ -608,6 +608,6 @@ mod claro_test {
         let src = include_str!("../examples/maps/claro.dmap");
         let w = World::parse(src).unwrap();
         assert_eq!(w.to_string(), src);
-        assert!(w.entities.len() == 40 && w.env.fog.is_some() && w.by_kind("model").count() == 9);
+        assert!(w.entities.len() == 45 && w.env.fog.is_some() && w.by_kind("model").count() == 12 && w.by_kind("light").count() == 2);
     }
 }

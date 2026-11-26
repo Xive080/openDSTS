@@ -46,7 +46,21 @@ struct Globals {
     amb_ground: vec4<f32>,
     sky_h: vec4<f32>,
     sky_z: vec4<f32>,
+    // x: etapas (F_*); y: bit 0 = salida HDR (sin tonemap, para el postproceso)
     flags: vec4<u32>,
+    // luces: x cantidad, y tiles en X, z lado del tile (px), w 1 = lista por tile / 0 = lista global
+    light_info: vec4<u32>,
+};
+// Luz puntual o foco (ver `lights.rs`)
+struct Light {
+    // xyz posición, w radio
+    pos_r: vec4<f32>,
+    // rgb color * intensidad, w = 1 si es foco
+    color: vec4<f32>,
+    // xyz dirección del foco, w coseno exterior
+    dir_cos: vec4<f32>,
+    // x = 1 / (cos interior - cos exterior)
+    extra: vec4<f32>,
 };
 struct Material {
     color: vec4<f32>,
@@ -64,6 +78,9 @@ struct Material {
 struct Palette { rows: array<vec4<f32>, 768>, };
 
 @group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> lights: array<Light>;
+@group(0) @binding(2) var<storage, read> tile_ranges: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> tile_idx: array<u32>;
 @group(1) @binding(0) var<uniform> mat: Material;
 @group(1) @binding(1) var tex: texture_2d<f32>;
 @group(1) @binding(2) var samp: sampler;
@@ -199,6 +216,41 @@ fn filmic(x: vec3<f32>) -> vec3<f32> {
     return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Inversa de `filmic` (para llevar colores ya "de pantalla" al espacio HDR previo al tonemap).
+fn inv_filmic(c: vec3<f32>) -> vec3<f32> {
+    let y = clamp(c, vec3<f32>(0.0), vec3<f32>(0.995));
+    let a = 2.43 * y - vec3<f32>(2.51);
+    let b = 0.59 * y - vec3<f32>(0.03);
+    let cc = 0.14 * y;
+    return (-b - sqrt(b * b - 4.0 * a * cc)) / (2.0 * a);
+}
+
+// Aporte de una luz puntual/foco: GGX + difuso, atenuación inverse-square con ventana de radio.
+fn light_contrib(L: Light, wpos: vec3<f32>, n: vec3<f32>, v: vec3<f32>, diffuse_col: vec3<f32>, f0: vec3<f32>, alpha: f32, nv: f32, pbr: bool) -> vec3<f32> {
+    let d = L.pos_r.xyz - wpos;
+    let d2 = dot(d, d);
+    let r = L.pos_r.w;
+    if (d2 >= r * r) { return vec3<f32>(0.0); }
+    let l = d * inverseSqrt(max(d2, 1e-8));
+    let ndl = max(dot(n, l), 0.0);
+    if (ndl <= 0.0) { return vec3<f32>(0.0); }
+    let x = d2 / (r * r);
+    let win = clamp(1.0 - x * x, 0.0, 1.0);
+    var att = win * win / (d2 + 0.25);
+    if (L.color.w > 0.5) {
+        let t = clamp((dot(-l, L.dir_cos.xyz) - L.dir_cos.w) * L.extra.x, 0.0, 1.0);
+        att = att * t * t * (3.0 - 2.0 * t);
+    }
+    if (att <= 0.0) { return vec3<f32>(0.0); }
+    var spec = vec3<f32>(0.0);
+    if (pbr) {
+        let h = normalize(l + v);
+        let a = max(alpha, 0.04);
+        spec = d_ggx(max(dot(n, h), 0.0), a) * v_smith(ndl, nv, a) * fresnel(f0, max(dot(v, h), 0.0)) * PI;
+    }
+    return (diffuse_col + spec) * L.color.rgb * (att * ndl);
+}
+
 @fragment
 fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
     let fl = g.flags.x;
@@ -318,7 +370,23 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
             let occ = clamp(r.y * 0.5 + 0.6, 0.0, 1.0) * (0.35 + 0.65 * sun_vis);
             amb = amb + envc * env_brdf(f0, rough, nv) * g.fill_dir.w * mat.pbr.y * occ;
         }
-        col = direct + amb + emissive * 4.0;
+        // --- luces puntuales y focos (lista por tile o global)
+        var lamps = vec3<f32>(0.0);
+        let pbr_on = (fl & F_PBR) != 0u;
+        if (g.light_info.x > 0u) {
+            if (g.light_info.w == 1u) {
+                let tl = vec2<u32>(f.clip.xy) / g.light_info.z;
+                let rg = tile_ranges[tl.y * g.light_info.y + tl.x];
+                for (var i = 0u; i < rg.y; i++) {
+                    lamps += light_contrib(lights[tile_idx[rg.x + i]], f.wpos, n, v, diffuse_col, f0, alpha, nv, pbr_on);
+                }
+            } else {
+                for (var i = 0u; i < g.light_info.x; i++) {
+                    lamps += light_contrib(lights[i], f.wpos, n, v, diffuse_col, f0, alpha, nv, pbr_on);
+                }
+            }
+        }
+        col = direct + amb + lamps + emissive * 4.0;
     } else {
         // iluminación plana antigua (hemisferio + sol Lambert), con especular GGX si hay etapa PBR
         let hemi = mix(g.ground.rgb, g.sky.rgb, n.y * 0.5 + 0.5);
@@ -333,24 +401,30 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
     }
 
     // --- etapa 4: exposición + tonemapping
+    // Con salida HDR el tonemap lo hace la composición del postproceso (tras el bloom).
+    let hdr = (g.flags.y & 1u) != 0u;
     if ((fl & F_TONE) != 0u) {
         let ex = select(1.0, g.sun_color.w, (fl & F_LIGHT) != 0u);
-        col = filmic(col * ex);
+        col = col * ex;
+        if (!hdr) { col = filmic(col); }
     } else if ((fl & F_LIGHT) != 0u) {
-        col = clamp(col * g.sun_color.w, vec3<f32>(0.0), vec3<f32>(1.0));
+        col = col * g.sun_color.w;
+        if (!hdr) { col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)); }
     }
 
     // --- niebla (en espacio de pantalla lineal, tras el tonemapping)
     let dist = distance(f.wpos, g.eye.xyz);
+    // en HDR la niebla se mezcla antes del tonemap: su color se lleva al espacio previo al tonemap
+    let fog_rgb = select(g.fog.rgb, inv_filmic(g.fog.rgb), hdr && (fl & F_TONE) != 0u);
     if ((fl & F_FOG) != 0u) {
         let k = 3.0 / max(g.fogp.y - g.fogp.x, 1e-3);
         let fd = 1.0 - exp(-max(dist - g.fogp.x, 0.0) * k);
         let fh = (1.0 - exp(-dist * g.fog.w)) * exp(-max(f.wpos.y - g.fogp.w, 0.0) * g.fogp.z);
         let fk = 1.0 - (1.0 - fd) * (1.0 - fh);
-        col = mix(col, g.fog.rgb, clamp(fk, 0.0, 1.0));
+        col = mix(col, fog_rgb, clamp(fk, 0.0, 1.0));
     } else {
         let fk = clamp((dist - g.fogp.x) / max(g.fogp.y - g.fogp.x, 1e-3), 0.0, 1.0);
-        col = mix(col, g.fog.rgb, fk * fk * (3.0 - 2.0 * fk));
+        col = mix(col, fog_rgb, fk * fk * (3.0 - 2.0 * fk));
     }
     return vec4<f32>(col, t.a);
 }
@@ -382,5 +456,7 @@ fn fs_sky(s: SkyOut) -> @location(0) vec4<f32> {
     let l = normalize(g.light_dir.xyz);
     let sd = max(dot(d, l), 0.0);
     col = col + g.sun_color.rgb * 0.12 * (pow(sd, 700.0) * 4.0 + pow(sd, 12.0) * 0.12);
-    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+    if ((g.flags.y & 1u) != 0u && (g.flags.x & F_TONE) != 0u) { col = inv_filmic(col); }
+    return vec4<f32>(col, 1.0);
 }

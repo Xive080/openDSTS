@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Genera glTF de prueba (python3 puro): cube.glb, plane.gltf(+bin), hier.glb."""
+"""Genera glTF de prueba (python3 puro): cube.glb, plane.gltf(+bin), hier.glb, map.glb, lampara.glb."""
 import json, struct, zlib, sys, os
 
 out = sys.argv[1]
@@ -186,4 +186,18 @@ j = {"asset": {"version": "2.0", "generator": "make_gltf.py"}, "scene": 0, "scen
      "images": [{"bufferView": iv[0], "mimeType": "image/png", "name": "damero"}, {"bufferView": iv[1], "mimeType": "image/png", "name": "bumps"}, {"bufferView": iv[2], "mimeType": "image/png", "name": "cubo"}],
      "bufferViews": b.views, "accessors": b.acc, "buffers": [{"byteLength": len(b.data)}]}
 open(f"{out}/map.glb", "wb").write(glb(j, b.data))
+# ---- lámpara de poste: poste oscuro + bombilla emisiva + nodo Light_ (luz puntual cálida vía extras) ----
+b = B()
+post = prim([(x*0.06, (y+1)*1.1, z*0.06) for (x, y, z) in CP], CN, CUV, CI, 0)
+bs = uvsphere(0.16)
+bulb = prim([(x, y+2.3, z) for (x, y, z) in bs[0]], bs[1], bs[2], bs[3], 1)
+cap = prim([(x*0.22, y*0.04+2.62, z*0.22) for (x, y, z) in CP], CN, CUV, CI, 0)
+j = {"asset": {"version": "2.0", "generator": "make_gltf.py"}, "scene": 0, "scenes": [{"nodes": [0, 1]}],
+     "extensionsUsed": ["KHR_materials_emissive_strength"],
+     "nodes": [{"name": "Lampara", "mesh": 0}, {"name": "Light_Bombilla", "translation": [0, 2.3, 0], "extras": {"color": [1.0, 0.62, 0.28], "intensity": 14, "radius": 10}}],
+     "meshes": [{"name": "LamparaM", "primitives": [post, cap, bulb]}],
+     "materials": [{"name": "Poste", "pbrMetallicRoughness": {"baseColorFactor": [0.08, 0.08, 0.09, 1], "metallicFactor": 0.8, "roughnessFactor": 0.4}},
+                   {"name": "Bombilla", "emissiveFactor": [1.0, 0.62, 0.25], "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 6.0}}, "pbrMetallicRoughness": {"baseColorFactor": [0.1, 0.07, 0.04, 1], "metallicFactor": 0.0, "roughnessFactor": 0.5}}],
+     "bufferViews": b.views, "accessors": b.acc, "buffers": [{"byteLength": len(b.data)}]}
+open(f"{out}/lampara.glb", "wb").write(glb(j, b.data))
 print("ok", out)

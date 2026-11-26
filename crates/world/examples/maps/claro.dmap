@@ -2,7 +2,7 @@ dmap 1
 name claro
 camera 0 46 50 42 2 0 -3
 sky 0.16 0.24 0.17
-fog 0.5 0.6 0.55 70 160
+fog 0.5 0.6 0.55 70 160 0.003
 sun 0.45 0.85 0.35 0.9
 ambient 0.62 0.68 0.76 0.34 0.32 0.26
 
@@ -199,3 +199,33 @@ entity scatter_03 custom proc:scatter
 
 entity scatter_04 custom proc:scatter
   prop args treel01.geom -40 -44 5 -30 40 4 0.5 0.7
+
+entity poste_cabana model ../models/lampara.glb
+  pos -5 0 1.2
+  prop snap ground
+  prop collide none
+
+entity poste_cabana2 model ../models/lampara.glb
+  pos -15.3 0 7.2
+  prop snap ground
+  prop collide none
+
+entity poste_arco model ../models/lampara.glb
+  pos 5.2 0 2.6
+  prop snap ground
+  prop collide none
+
+entity lampara_estanque light point
+  pos 14.5 1.6 -4
+  color 0.35 0.75 0.7
+  intensity 9
+  radius 10
+
+entity foco_sendero light spot
+  pos 9 6.5 5.5
+  color 1 0.93 0.8
+  intensity 70
+  radius 20
+  angle 32
+  prop dir -3 -6 -2.5
+  prop inner 18

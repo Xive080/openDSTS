@@ -1774,6 +1774,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "texport"
+version = "0.1.0"
+dependencies = [
+ "geom",
+ "glam",
+ "mvgl",
+ "pollster",
+ "render",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
