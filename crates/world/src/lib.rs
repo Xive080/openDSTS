@@ -54,6 +54,11 @@ pub struct Environment {
     pub fog: Option<Fog>,
     pub sun: Option<Sun>,
     pub ambient: Option<Ambient>,
+    /// `look exposición saturación contraste bloom`: gradación por mapa (equivale a --exposure/--saturation/--contrast/--bloom; la línea de órdenes manda).
+    pub look: Option<[f32; 4]>,
+    /// Quinto número opcional de `look`: máscara de calidad del motor (1 = SSAO, 2 = IBL del cielo, 4 = sombras suaves, 8 = tonemap filmic + gradación de la foto, 16 = follaje aclarado en cascadas lejanas; 31 = todo).
+    /// Sin él (0) el mapa se ve como siempre. Equivale a `--quality N`.
+    pub look_quality: u32,
 }
 /// Cámara inicial: yaw, pitch (grados), distancia, fov (grados) y objetivo.
 #[derive(Clone, Debug, PartialEq)]
@@ -224,6 +229,11 @@ impl World {
                     let a = nums(&args, args.len(), ln, "sun")?;
                     let color = if a.len() == 7 { Vec3::new(a[4], a[5], a[6]) } else { Vec3::ONE };
                     w.env.sun = Some(Sun { dir: v3(&a), intensity: a[3], color });
+                }
+                "look" => {
+                    let a = nums(&args, args.len().clamp(4, 5), ln, "look")?;
+                    w.env.look = Some([a[0], a[1], a[2], a[3]]);
+                    w.env.look_quality = a.get(4).map_or(0, |q| q.max(0.0) as u32);
                 }
                 "ambient" => {
                     let a = nums(&args, 6, ln, "ambient")?;
@@ -442,6 +452,13 @@ impl fmt::Display for World {
             put3(&mut s, a.ground);
             s.push('\n');
         }
+        if let Some(l) = &self.env.look {
+            if self.env.look_quality != 0 {
+                let _ = writeln!(s, "look {} {} {} {} {}", l[0], l[1], l[2], l[3], self.env.look_quality);
+            } else {
+                let _ = writeln!(s, "look {} {} {} {}", l[0], l[1], l[2], l[3]);
+            }
+        }
         for e in &self.entities {
             let _ = write!(s, "\nentity {} {}", e.name, e.kind.tag());
             match &e.kind {
@@ -549,6 +566,17 @@ entity malla collider mesh col/simple.glb
 entity terreno custom terrain
   prop mitad 46
 ";
+
+    #[test]
+    fn look_con_cuatro_y_cinco_valores() {
+        let w = World::parse("dmap 1\nlook 0.3 0.8 1 0.25\n").unwrap();
+        assert_eq!((w.env.look, w.env.look_quality), (Some([0.3, 0.8, 1.0, 0.25]), 0));
+        let w = World::parse("dmap 1\nname t\nlook 0.3 0.8 1 0.25 31\n").unwrap();
+        assert_eq!((w.env.look, w.env.look_quality), (Some([0.3, 0.8, 1.0, 0.25]), 31));
+        assert_eq!(World::parse(&w.to_string()).unwrap().env.look_quality, 31);
+        assert!(World::parse("dmap 1\nlook 0.3 0.8 1 0.25 31 7\n").is_err());
+        assert!(World::parse("dmap 1\nlook 0.3 0.8 1\n").is_err());
+    }
 
     #[test]
     fn roundtrip_exacto() {

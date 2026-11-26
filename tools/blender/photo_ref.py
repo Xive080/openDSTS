@@ -5,7 +5,14 @@ import numpy as np
 
 W, HN = 751, 625          # cada captura: 751 x 625 (la foto mide 751x1252: N filas 0..624, S filas 627..1251)
 S_ROW0 = 627
-CAM = dict(pitch=35.0, fov=35.0, dist=18.0)   # calibracion (ver docs/BLENDER.md): pitch por la elipse de los discos, dist = escala supuesta
+# Calibracion v2 (ver docs/BLENDER.md "Calibracion de camara"): pitch 37 (elipse de la tapa 0,60 y de los discos), fov 19,5 (aristas verticales:
+# inclinacion ~0,12-0,14 a 250 px del centro; solape N/S), dist = f_px/55 (escala supuesta 55 px/m en el centro). ZN = objetivo z de la captura N.
+CAM = dict(pitch=37.0, fov=19.5, dist=33.0)
+ZN = -17.7
+TARGET_N = (0.0, 0.0, ZN)
+TARGET_S = (0.0, 0.0, 0.0)
+CAM_N_ARG = "0,%g,%g,%g,0,0,%g" % (CAM["pitch"], CAM["dist"], CAM["fov"], ZN)       # render_map --cam (captura N)
+CAM_S_ARG = "0,%g,%g,%g,0,0,0" % (CAM["pitch"], CAM["dist"], CAM["fov"])           # (captura S)
 
 
 def cam_basis(pitch, dist, target):
@@ -57,7 +64,7 @@ def classes(img):
     lum = 0.3 * r + 0.59 * g + 0.11 * b
     water = ((b > r + 25) & (b > 60) & (g > r)).astype(np.float32)
     gray = ((np.abs(r - g) < 20) & (np.abs(g - b) < 32) & (lum > 80) & (lum < 200)).astype(np.float32)
-    dirt = ((r > g + 6) & (g > b - 4) & (r - b > 38) & (lum > 110)).astype(np.float32)
+    dirt = ((r > g + 6) & (g > b - 4) & (r - b > 36) & (lum > 92)).astype(np.float32)
     tree = ((g > r) & (lum < 105) & (g - b > 8)).astype(np.float32)
     return dict(water=water, gray=gray, dirt=dirt, tree=tree, lum=lum)
 
@@ -106,3 +113,51 @@ def calibrate(cls_n, cls_s, pitches=(31, 33, 35, 37, 39, 42), zs=np.arange(-26.0
             res.append((float(np.abs(gn - gs)[ok].mean()), p, float(zn), int(ok.sum())))
     res.sort()
     return res
+
+
+def bilinear(arr, u, v):
+    """Muestreo bilineal (centro de pixel en +0.5) de arr (H,W,C) en pixeles u,v; fuera -> borde."""
+    h, w = arr.shape[:2]
+    x = np.asarray(u, np.float32) - 0.5
+    y = np.asarray(v, np.float32) - 0.5
+    x0 = np.floor(x).astype(int)
+    y0 = np.floor(y).astype(int)
+    fx = (x - x0)[..., None]
+    fy = (y - y0)[..., None]
+    x0c, x1c = np.clip(x0, 0, w - 1), np.clip(x0 + 1, 0, w - 1)
+    y0c, y1c = np.clip(y0, 0, h - 1), np.clip(y0 + 1, 0, h - 1)
+    return (arr[y0c, x0c] * (1 - fx) + arr[y0c, x1c] * fx) * (1 - fy) + (arr[y1c, x0c] * (1 - fx) + arr[y1c, x1c] * fx) * fy
+
+
+def inside(u, v, margin=0):
+    return (u >= margin) & (u < W - margin) & (v >= margin) & (v < HN - margin)
+
+
+# ---- camara antigua (v1) y migracion de coordenadas medidas con ella --------------------------------------------------
+OLD_CAM = dict(pitch=35.0, fov=35.0, dist=18.0)
+OLD_ZN = -18.8
+
+
+def remap_old(x, z, half="N", plane_y=0.0):
+    """Punto de mundo (x, z) medido con la camara v1 -> el punto que cae en el mismo pixel con la camara actual (mismo plano y)."""
+    t_old = (0.0, 0.0, OLD_ZN) if half == "N" else (0.0, 0.0, 0.0)
+    t_new = TARGET_N if half == "N" else TARGET_S
+    px, _ = project(np.array([x, plane_y, z], float), t_old, pitch=OLD_CAM["pitch"], dist=OLD_CAM["dist"], fov=OLD_CAM["fov"])
+    p = unproject(float(px[0]), float(px[1]), t_new, plane_y=plane_y)
+    return float(p[0]), float(p[2])
+
+
+# ---- entidades .dmap que emiten los scripts obj_*.py (build_map.py / dmap_merge.py las fusionan en el .dmap fuente) ----------
+GLB_REL = "../../../../../DSTS-textures/maps"       # ruta de los GLB relativa al .dmap (crates/world/examples/maps)
+
+
+def entity_block(name, glb, pos, yaw_deg=0.0, collide="none"):
+    a = math.radians(yaw_deg) / 2
+    s = f"entity {name} model {GLB_REL}/{glb}\n  pos {pos[0]:.3f} {pos[1]:.3f} {pos[2]:.3f}\n"
+    if abs(yaw_deg) > 1e-6:
+        s += f"  rot 0.00000 {math.sin(a):.5f} 0.00000 {math.cos(a):.5f}\n"
+    return s + f"  prop collide {collide}\n"
+
+
+def emit_entity(*a, **k):
+    print(entity_block(*a, **k), flush=True)

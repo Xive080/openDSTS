@@ -16,6 +16,17 @@ const F_FOG: u32 = 16u;
 const F_SKY: u32 = 32u;
 const F_TONE: u32 = 64u;
 const PI: f32 = 3.14159265;
+// bits de calidad (flags.z), activados por la directiva `look` del .dmap o `--quality`
+const Q_AO: u32 = 1u;
+const Q_IBL: u32 = 2u;
+const Q_SOFT: u32 = 4u;
+const Q_GRADE: u32 = 8u;
+const Q_PBR: u32 = 32u;
+const Q_PCSS: u32 = 64u;
+const Q_FOLIAGE: u32 = 256u;
+const Q_WATER: u32 = 512u;
+const Q_FOG: u32 = 1024u;
+const Q_CONTACT: u32 = 4096u;
 // Canal verde del mapa de normales: apunta hacia +v (convención D3D), la misma dirección que la bitangente
 // cross(N,T)*w de los vértices del juego (verificado, ver informe). +1 = tal cual; -1 invertiría el relieve.
 const NORMAL_Y: f32 = 1.0;
@@ -50,6 +61,10 @@ struct Globals {
     flags: vec4<u32>,
     // luces: x cantidad, y tiles en X, z lado del tile (px), w 1 = lista por tile / 0 = lista global
     light_info: vec4<u32>,
+    // calidad (`look`): armónicos esféricos (L2) del cielo ya cosenizados (radiancia media, HDR previa a exposición)
+    sh: array<vec4<f32>, 9>,
+    // x: radio de la sombra suave (texels), y: ganancia del especular del cielo, z/w: sin usar
+    qp: vec4<f32>,
 };
 // Luz puntual o foco (ver `lights.rs`)
 struct Light {
@@ -80,6 +95,7 @@ struct Palette { rows: array<vec4<f32>, 768>, };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> lights: array<Light>;
 @group(0) @binding(2) var<storage, read> tile_ranges: array<vec2<u32>>;
+@group(0) @binding(4) var ao_tex: texture_2d<f32>;
 @group(0) @binding(3) var<storage, read> tile_idx: array<u32>;
 @group(1) @binding(0) var<uniform> mat: Material;
 @group(1) @binding(1) var tex: texture_2d<f32>;
@@ -102,6 +118,10 @@ struct VsIn {
     @location(4) weights: vec4<f32>,
     // tangente del vértice (xyz) y signo de la bitangente (w); ceros = sin tangente
     @location(5) tangent: vec4<f32>,
+    // matriz de modelo de la instancia (3 filas fila-mayor)
+    @location(6) i0: vec4<f32>,
+    @location(7) i1: vec4<f32>,
+    @location(8) i2: vec4<f32>,
 };
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -138,6 +158,22 @@ fn vs_main(v: VsIn) -> VsOut {
             t += w * skin_dir(b, v.tangent.xyz);
         }
     }
+    // matriz de instancia (identidad si la malla lleva paleta propia)
+    let ip = vec4<f32>(p, 1.0);
+    p = vec3<f32>(dot(v.i0, ip), dot(v.i1, ip), dot(v.i2, ip));
+    n = vec3<f32>(dot(v.i0.xyz, n), dot(v.i1.xyz, n), dot(v.i2.xyz, n));
+    t = vec3<f32>(dot(v.i0.xyz, t), dot(v.i1.xyz, t), dot(v.i2.xyz, t));
+    if ((g.flags.z & Q_FOLIAGE) != 0u && mat.mr.w > 1.5) {
+        // viento: oscilación de baja frecuencia con fase por posición de mundo; más amplitud cuanto más alta la copa
+        let origin_y = pal.rows[1].w + v.i1.w;
+        let hgt = clamp((p.y - origin_y) / 6.0, 0.0, 1.0);
+        let amp = 0.02 + 0.07 * hgt * hgt;
+        let tt = g.qp.z;
+        let ph = p.x * 0.45 + p.z * 0.35;
+        p.x += amp * (sin(tt * 1.6 + ph) + 0.4 * sin(tt * 3.7 + p.z * 1.9));
+        p.z += amp * (sin(tt * 1.3 + ph + 1.7) + 0.4 * sin(tt * 3.1 + p.x * 1.7));
+        p.y += amp * 0.3 * sin(tt * 2.2 + ph);
+    }
     var o: VsOut;
     o.wpos = p;
     o.normal = n;
@@ -160,7 +196,12 @@ fn fs_shadow(f: VsOut) {
 }
 
 // Visibilidad del sol (1 = iluminado) con PCF de 3x3 sobre la cascada que corresponde a la distancia de vista.
-fn shadow_visibility(wpos: vec3<f32>, ng: vec3<f32>, ndl: f32, view_depth: f32) -> f32 {
+// ruido de gradiente entrelazado (Jimenez): 0..1 por píxel
+fn ign(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn shadow_visibility(wpos: vec3<f32>, ng: vec3<f32>, ndl: f32, view_depth: f32, frag: vec2<f32>) -> f32 {
     var c = 0;
     if (view_depth > g.casc_split.x) { c = 1; }
     if (view_depth > g.casc_split.y) { c = 2; }
@@ -168,22 +209,66 @@ fn shadow_visibility(wpos: vec3<f32>, ng: vec3<f32>, ndl: f32, view_depth: f32) 
     let texel = g.casc_texel[c];
     // desplazamiento por la normal: más fuerte en rasante
     let slope = 1.0 - clamp(ndl, 0.0, 1.0);
-    let p = wpos + ng * texel * (1.5 + 2.5 * slope);
+    let soft = (g.flags.z & Q_SOFT) != 0u;
+    let p = wpos + ng * texel * (1.5 + 2.5 * slope + select(0.0, g.qp.x * 0.6, soft));
     let ls = g.casc_vp[c] * vec4<f32>(p, 1.0);
     let uv = vec2<f32>(ls.x * 0.5 + 0.5, 0.5 - ls.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ls.z > 1.0) { return 1.0; }
     let dref = ls.z - g.casc_split.w;
     let ts = 1.0 / f32(textureDimensions(shadow_tex).x);
     var sum = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            sum += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(f32(x), f32(y)) * ts, c, dref);
+    if ((g.flags.z & Q_SOFT) != 0u) {
+        // penumbra suave: disco de Vogel de 16 taps girado por ruido de pantalla (la comparación hardware ya filtra bilineal)
+        var rad = g.qp.x * ts;
+        let ang = ign(frag) * 6.2831853;
+        if ((g.flags.z & Q_PCSS) != 0u) {
+            // PCSS: búsqueda de oclusores -> penumbra proporcional a la distancia al oclusor (tamaño angular del sol)
+            let dim = vec2<f32>(textureDimensions(shadow_tex));
+            let zscale = max(abs(g.casc_vp[c][2][2]), 1e-6);
+            let search = 10.0 * ts;
+            var bsum = 0.0;
+            var bn = 0.0;
+            for (var i = 0; i < 12; i++) {
+                let r = sqrt((f32(i) + 0.5) / 12.0);
+                let th = f32(i) * 2.3999632 + ang;
+                let suv = uv + vec2<f32>(cos(th), sin(th)) * r * search;
+                let z = textureLoad(shadow_tex, vec2<i32>(clamp(suv, vec2<f32>(0.0), vec2<f32>(0.9999)) * dim), c, 0);
+                if (z < dref - 0.0005) { bsum += z; bn += 1.0; }
+            }
+            if (bn > 0.0) {
+                let dz_world = (dref - bsum / bn) / zscale;
+                let pen_world = dz_world * 0.035;
+                rad = clamp(pen_world / max(g.casc_texel[c], 1e-5), g.qp.x, 12.0) * ts;
+            }
         }
+        for (var i = 0; i < 16; i++) {
+            let r = sqrt((f32(i) + 0.5) / 16.0);
+            let th = f32(i) * 2.3999632 + ang;
+            sum += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(cos(th), sin(th)) * r * rad, c, dref);
+        }
+        sum = sum / 16.0;
+    } else {
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                sum += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(f32(x), f32(y)) * ts, c, dref);
+            }
+        }
+        sum = sum / 9.0;
     }
-    let vis = sum / 9.0;
+    let vis = sum;
     // desvanecer al final del alcance de la última cascada
     let fade = clamp((g.casc_split.z - view_depth) / (0.15 * g.casc_split.z), 0.0, 1.0);
     return mix(1.0, vis, fade);
+}
+
+fn hash21(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash21(i), hash21(i + vec2<f32>(1.0, 0.0)), u.x), mix(hash21(i + vec2<f32>(0.0, 1.0)), hash21(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
 }
 
 // ---------------------------------------------------------------- BRDF
@@ -211,6 +296,14 @@ fn env_brdf(f0: vec3<f32>, rough: f32, nv: f32) -> vec3<f32> {
     let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
     return f0 * ab.x + vec3<f32>(ab.y);
 }
+// Términos (escala, sesgo) de la integral DFG; para la compensación de multi-dispersión.
+fn env_dfg(rough: f32, nv: f32) -> vec2<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = rough * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+}
 fn filmic(x: vec3<f32>) -> vec3<f32> {
     let v = max(x, vec3<f32>(0.0));
     return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -223,6 +316,26 @@ fn inv_filmic(c: vec3<f32>) -> vec3<f32> {
     let b = 0.59 * y - vec3<f32>(0.03);
     let cc = 0.14 * y;
     return (-b - sqrt(b * b - 4.0 * a * cc)) / (2.0 * a);
+}
+
+// ---- IBL del cielo (calidad): irradiancia por armónicos esféricos y especular prefiltrado analítico
+fn sh_irradiance(n: vec3<f32>) -> vec3<f32> {
+    let x = n.x; let y = n.y; let z = n.z;
+    var e = 0.886227 * g.sh[0].rgb - 0.247708 * g.sh[6].rgb;
+    e += 0.743125 * g.sh[6].rgb * z * z + 0.429043 * g.sh[8].rgb * (x * x - y * y);
+    e += 2.0 * 0.429043 * (g.sh[4].rgb * x * y + g.sh[7].rgb * x * z + g.sh[5].rgb * y * z);
+    e += 2.0 * 0.511664 * (g.sh[3].rgb * x + g.sh[1].rgb * y + g.sh[2].rgb * z);
+    return max(e, vec3<f32>(0.0));
+}
+// Radiancia del cielo en la dirección d (misma función que `lighting::sky_radiance`), HDR previa a exposición.
+fn sky_ibl(d: vec3<f32>) -> vec3<f32> {
+    let up = clamp(d.y, 0.0, 1.0);
+    var col = mix(g.sky_h.rgb, g.sky_z.rgb, pow(up, 0.55));
+    if (d.y < 0.0) { col = mix(g.sky_h.rgb, g.ground.rgb * 0.6, clamp(-d.y * 3.0, 0.0, 1.0)); }
+    let c = inv_filmic(col);
+    let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let n = (vec3<f32>(l) + (c - vec3<f32>(l)) * 0.55) * vec3<f32>(1.05, 1.0, 0.95);
+    return n * g.qp.y / max(g.sun_color.w, 1e-3);
 }
 
 // Aporte de una luz puntual/foco: GGX + difuso, atenuación inverse-square con ventana de radio.
@@ -264,9 +377,21 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
         let lum = dot(t.rgb, vec3<f32>(0.33, 0.33, 0.33));
         t = mix(t, vec4<f32>(vec3<f32>(lum) * vec3<f32>(0.95, 0.9, 0.85) * 0.8, 1.0), clamp(f.splat.w, 0.0, 1.0));
         t = vec4<f32>(t.rgb * f.splat.z, 1.0);
+        if ((g.flags.z & Q_FOLIAGE) != 0u) {
+            // variación de tono de la hierba por ruido de mundo: parches secos suaves y manchas de luminancia a dos escalas
+            let n1 = vnoise(f.wpos.xz * 0.11);
+            let n2 = vnoise(f.wpos.xz * 0.9 + vec2<f32>(7.0, 3.0));
+            let dry = smoothstep(0.55, 0.85, n1) * (1.0 - clamp(f.splat.x + f.splat.y, 0.0, 1.0));
+            t = vec4<f32>(t.rgb * mix(vec3<f32>(1.0), vec3<f32>(1.10, 1.0, 0.78), dry * 0.7) * (0.92 + 0.16 * n2), 1.0);
+        }
     }
     t = t * mat.color;
-    if (mat.params.x > 0.0 && t.a < mat.params.x) { discard; }
+    if (mat.params.x > 0.0) {
+        // alpha-test suavizado: con alpha-to-coverage (pipelines opacos) el alfa de salida es la cobertura
+        let aa = clamp((t.a - mat.params.x) / max(fwidth(t.a), 1e-3) + 0.5, 0.0, 1.0);
+        if (aa <= 0.0) { discard; }
+        t.a = aa;
+    }
 
     // --- normal geométrica (de vértice o de cara por derivadas)
     var ng = f.normal;
@@ -331,6 +456,28 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
         }
     }
     rough = clamp(rough, 0.05, 1.0);
+    let water = (g.flags.z & Q_WATER) != 0u && mat.mr.w > 0.5 && mat.mr.w < 1.5;
+    if (water) {
+        // agua: normales de ondas a dos octavas (ruido de mundo), rugosidad mínima para que el sol no queme y color de fondo oscuro
+        // ondas: dos octavas que se desplazan en direcciones distintas con el tiempo
+        let tt = g.qp.z;
+        let pa = f.wpos.xz * 1.3 + vec2<f32>(tt * 0.18, tt * 0.07);
+        let pb = f.wpos.xz * 4.1 + vec2<f32>(3.0 - tt * 0.31, 9.0 + tt * 0.22);
+        let e = 0.05;
+        let h0 = vnoise(pa) * 0.6 + vnoise(pb) * 0.4;
+        let hx = vnoise(pa + vec2<f32>(e * 1.3, 0.0)) * 0.6 + vnoise(pb + vec2<f32>(e * 4.1, 0.0)) * 0.4;
+        let hz = vnoise(pa + vec2<f32>(0.0, e * 1.3)) * 0.6 + vnoise(pb + vec2<f32>(0.0, e * 4.1)) * 0.4;
+        n = normalize(n + vec3<f32>(-(hx - h0), 0.0, -(hz - h0)) * (1.0 / e) * 0.10);
+        rough = max(rough, 0.16);
+        t = vec4<f32>(t.rgb * vec3<f32>(0.75, 0.85, 0.9), t.a);
+    }
+    // antialiasing del especular (Tokuyoshi-Kaplanyan): ensancha la rugosidad con la varianza de la normal en el píxel
+    if ((g.flags.z & Q_PBR) != 0u) {
+        let dnx = dpdx(n);
+        let dny = dpdy(n);
+        let var_n = 0.25 * (dot(dnx, dnx) + dot(dny, dny));
+        rough = sqrt(min(rough * rough + min(2.0 * var_n, 0.18), 1.0));
+    }
     let alpha = rough * rough;
     let nv = max(dot(n, v), 1e-3);
     let diffuse_col = t.rgb * (1.0 - metal);
@@ -345,9 +492,11 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
         col = t.rgb * select(1.0, 1.6, (fl & F_LIGHT) != 0u);
     } else if ((fl & F_LIGHT) != 0u) {
         // --- etapa 2: sol HDR + relleno + hemisferio
-        let ndl = max(dot(n, l), 0.0);
+        var ndl = max(dot(n, l), 0.0);
+        let foliage = (g.flags.z & Q_FOLIAGE) != 0u && (mat.params.x > 0.0 || mat.mr.w > 1.5);
+        if (foliage) { ndl = clamp((dot(n, l) + 0.4) / 1.4, 0.0, 1.0); } // wrap lighting
         if ((fl & F_SHADOW) != 0u && ndl_g > -0.2) {
-            sun_vis = shadow_visibility(f.wpos, ng, ndl_g, 1.0 / f.clip.w);
+            sun_vis = shadow_visibility(f.wpos, ng, ndl_g, 1.0 / f.clip.w, f.clip.xy);
         }
         let sun_e = g.sun_color.rgb * g.light_dir.w;
         let h = normalize(l + v);
@@ -356,19 +505,63 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
             let nh = max(dot(n, h), 0.0);
             spec = d_ggx(nh, alpha) * v_smith(ndl, nv, alpha) * fresnel(f0, max(dot(v, h), 0.0)) * PI;
         }
-        let direct = (diffuse_col + spec) * sun_e * ndl * sun_vis;
-        let hemi = mix(g.amb_ground.rgb, g.amb_sky.rgb, n.y * 0.5 + 0.5);
-        let fl_dir = normalize(g.fill_dir.xyz);
-        let fill = g.fill_color.rgb * 0.04 * clamp(dot(n, fl_dir) * 0.5 + 0.5, 0.0, 1.0);
-        var amb = diffuse_col * (hemi + fill);
-        // etapa 2b: reflexión de entorno (cubemap del material)
-        if ((fl & F_IBL) != 0u && mat.has.z > 0.5) {
+        var ms = vec3<f32>(1.0);
+        if ((g.flags.z & Q_PBR) != 0u) {
+            // compensación de energía por multi-dispersión (Fdez-Agüera)
+            let dfg = env_dfg(rough, nv);
+            ms = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-3) - 1.0);
+        }
+        var direct = (diffuse_col + min(spec * ms, vec3<f32>(select(1.0e4, 2.5, water)))) * sun_e * ndl * sun_vis;
+        if (foliage) {
+            // translucidez: la luz atraviesa la hoja cuando el sol queda detrás respecto al observador
+            let back = pow(clamp(dot(v, -l), 0.0, 1.0), 2.5) * clamp(-dot(n, l) * 0.5 + 0.5, 0.0, 1.0);
+            direct = direct + diffuse_col * vec3<f32>(0.95, 1.0, 0.30) * sun_e * back * 1.1 * sun_vis;
+            // hojas iluminadas: tono más cálido/amarillo y borde luminoso por rasante (fresnel del cielo)
+            direct = direct + diffuse_col * vec3<f32>(0.22, 0.14, -0.04) * sun_e * ndl * sun_vis * 0.5;
+            let rim = pow(1.0 - clamp(nv, 0.0, 1.0), 3.0);
+            direct = direct + diffuse_col * vec3<f32>(0.9, 1.0, 0.55) * (sun_e * 0.35 * sun_vis + vec3<f32>(0.12)) * rim * 0.8;
+        }
+        let q = g.flags.z;
+        var amb: vec3<f32>;
+        if ((q & Q_IBL) != 0u) {
+            // cielo como luz: irradiancia (SH) para el difuso y reflejo prefiltrado para el especular
+            amb = diffuse_col * sh_irradiance(n);
             let r = reflect(-v, n);
-            let lod = rough * f32(textureNumLevels(envtex) - 1u);
-            let envc = textureSampleLevel(envtex, samp, r, lod).rgb;
-            // oclusión de especular: nada de cielo desde abajo; las zonas en sombra reflejan menos
-            let occ = clamp(r.y * 0.5 + 0.6, 0.0, 1.0) * (0.35 + 0.65 * sun_vis);
-            amb = amb + envc * env_brdf(f0, rough, nv) * g.fill_dir.w * mat.pbr.y * occ;
+            let rr = normalize(mix(r, n, rough * rough * 0.6));
+            let envc = mix(sky_ibl(rr), sh_irradiance(n), rough * rough);
+            var occ = clamp(r.y * 0.5 + 0.6, 0.0, 1.0) * (0.35 + 0.65 * sun_vis);
+            var sp_e = env_brdf(f0, rough, nv);
+            if ((q & Q_PBR) != 0u) {
+                // horizon occlusion: el reflejo que apunta bajo la superficie geométrica no ve cielo
+                let hz = clamp(1.0 + 1.2 * dot(r, ng), 0.0, 1.0);
+                occ = occ * hz * hz;
+                let dfg = env_dfg(rough, nv);
+                sp_e = sp_e * (vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-3) - 1.0));
+            }
+            amb = amb + envc * sp_e * mat.pbr.y * occ;
+        } else {
+            let hemi = mix(g.amb_ground.rgb, g.amb_sky.rgb, n.y * 0.5 + 0.5);
+            let fl_dir = normalize(g.fill_dir.xyz);
+            let fill = g.fill_color.rgb * 0.04 * clamp(dot(n, fl_dir) * 0.5 + 0.5, 0.0, 1.0);
+            amb = diffuse_col * (hemi + fill);
+            // etapa 2b: reflexión de entorno (cubemap del material)
+            if ((fl & F_IBL) != 0u && mat.has.z > 0.5) {
+                let r = reflect(-v, n);
+                let lod = rough * f32(textureNumLevels(envtex) - 1u);
+                let envc = textureSampleLevel(envtex, samp, r, lod).rgb;
+                // oclusión de especular: nada de cielo desde abajo; las zonas en sombra reflejan menos
+                let occ = clamp(r.y * 0.5 + 0.6, 0.0, 1.0) * (0.35 + 0.65 * sun_vis);
+                amb = amb + envc * env_brdf(f0, rough, nv) * g.fill_dir.w * mat.pbr.y * occ;
+            }
+        }
+        // AO (solo ambiente) y sombras de contacto (solo luz directa), precalculados a media resolución
+        if ((q & Q_AO) != 0u) {
+            let ad = vec2<i32>(textureDimensions(ao_tex));
+            if (ad.x > 1) {
+                let aov = textureLoad(ao_tex, min(vec2<i32>(f.clip.xy * 0.5), ad - vec2<i32>(1)), 0).rg;
+                amb = amb * aov.r;
+                direct = direct * aov.g;
+            }
         }
         // --- luces puntuales y focos (lista por tile o global)
         var lamps = vec3<f32>(0.0);
@@ -421,7 +614,15 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
         let fd = 1.0 - exp(-max(dist - g.fogp.x, 0.0) * k);
         let fh = (1.0 - exp(-dist * g.fog.w)) * exp(-max(f.wpos.y - g.fogp.w, 0.0) * g.fogp.z);
         let fk = 1.0 - (1.0 - fd) * (1.0 - fh);
-        col = mix(col, fog_rgb, clamp(fk, 0.0, 1.0));
+        var fogc = fog_rgb;
+        if ((g.flags.z & Q_FOG) != 0u) {
+            // dispersión hacia el sol: la niebla se calienta y aclara en la dirección del sol
+            let rd = normalize(f.wpos - g.eye.xyz);
+            let sd = pow(clamp(dot(rd, normalize(g.light_dir.xyz)), 0.0, 1.0), 6.0);
+            let sun_tint = normalize(g.sun_color.rgb + vec3<f32>(0.05)) * 1.6;
+            fogc = fog_rgb * (vec3<f32>(1.0) + sun_tint * sd * 0.55);
+        }
+        col = mix(col, fogc, clamp(fk, 0.0, 1.0));
     } else {
         let fk = clamp((dist - g.fogp.x) / max(g.fogp.y - g.fogp.x, 1e-3), 0.0, 1.0);
         col = mix(col, fog_rgb, fk * fk * (3.0 - 2.0 * fk));

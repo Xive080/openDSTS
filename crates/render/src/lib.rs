@@ -6,6 +6,7 @@ pub mod assets;
 pub mod cubemap;
 pub mod dds;
 pub mod bloom;
+mod ao;
 pub mod gltf_scene;
 pub mod lights;
 pub mod map;
@@ -74,6 +75,10 @@ struct Globals {
     flags: [u32; 4],
     /// Luces: cantidad, tiles en X, lado del tile, 1 = lista por tile.
     light_info: [u32; 4],
+    /// Calidad: armónicos esféricos del cielo (L2, radiancia media previa a exposición).
+    sh: [[f32; 4]; 9],
+    /// x radio de sombra suave (texels), y ganancia del cielo como luz.
+    qp: [f32; 4],
 }
 
 /// Entorno de una escena: cielo, luz direccional, hemisferio y niebla.
@@ -253,6 +258,41 @@ pub struct DrawMesh {
     pub palette: Vec<u32>,
     /// ¿Entra en el mapa de sombras? (opaco, con iluminación).
     pub casts_shadow: bool,
+    /// Trozos espaciales (rejilla XZ) de las mallas grandes sin huesos: permiten descartar trozos fuera de cámara/cascada.
+    chunks: Vec<Chunk>,
+    /// Índices aclarados (1/2, 1/4) de las mallas pequeñas que se repiten mucho (árboles) para las cascadas lejanas.
+    lod: Vec<(wgpu::Buffer, u32)>,
+}
+
+/// Trozo de una malla grande: su propio buffer de índices (comparte vértices) y su AABB de reposo.
+struct Chunk {
+    ib: wgpu::Buffer,
+    icount: u32,
+    /// Versiones aclaradas (1 de cada 2 y 1 de cada 4 triángulos) de las mallas con alpha-test (follaje) para las cascadas lejanas.
+    lod: Vec<(wgpu::Buffer, u32)>,
+    lo: Vec3,
+    hi: Vec3,
+}
+
+/// Mallas con más índices que esto se parten en trozos de `CHUNK_CELL` m.
+const CHUNK_MIN_INDICES: usize = 6000;
+const CHUNK_CELL: f32 = 8.0;
+
+/// ¿Cae la caja `lo..hi` (en el espacio de `m`) completamente fuera de algún plano del volumen de `vp`?
+/// `z_planes` activa los planos near/far (cámara); en sombras se desactivan (casters delante del recorte siguen dejando sombra).
+fn box_outside(vp: &Mat4, m: Option<&Mat4>, lo: Vec3, hi: Vec3, z_planes: bool) -> bool {
+    let mvp = m.map_or(*vp, |m| *vp * *m);
+    let mut out = [true; 6];
+    for p in lighting::aabb_corners(lo, hi) {
+        let c = mvp * p.extend(1.0);
+        out[0] &= c.x < -c.w * 1.02;
+        out[1] &= c.x > c.w * 1.02;
+        out[2] &= c.y < -c.w * 1.02;
+        out[3] &= c.y > c.w * 1.02;
+        out[4] &= c.z < 0.0 && z_planes;
+        out[5] &= c.z > c.w && z_planes;
+    }
+    out.iter().any(|&o| o)
 }
 
 pub struct Model {
@@ -274,6 +314,10 @@ pub struct Renderer {
     timer: Option<GpuTimer>,
     /// Tiempo de GPU (ms) del último `render_scene_ex`, si hay soporte de marcas de tiempo.
     pub last_gpu_ms: std::cell::Cell<Option<f32>>,
+    /// Desglose (ms) del último fotograma medido: sombras, escena (prepasada+color), AO, postproceso.
+    pub last_pass_ms: std::cell::Cell<[f32; 4]>,
+    /// Tiempo de animación (s) para el viento y el agua; lo fija la aplicación antes de dibujar.
+    pub anim_time: std::cell::Cell<f32>,
     /// Medir el tiempo de GPU en cada fotograma (apagado por defecto; tiene un pequeño coste).
     pub gpu_timing: std::cell::Cell<bool>,
     device: wgpu::Device,
@@ -285,6 +329,7 @@ pub struct Renderer {
     sky_pipeline: wgpu::RenderPipeline,
     sky_pipeline_hdr: wgpu::RenderPipeline,
     bloom: bloom::BloomPipes,
+    ao: ao::AoPipes,
     /// Pasada de profundidad: [tiras, listas].
     shadow_pipelines: [wgpu::RenderPipeline; 2],
     /// Prepasada de profundidad de los opacos (con luces dinámicas): `[hdr][lista]`, sin escritura de color.
@@ -374,7 +419,7 @@ impl Renderer {
 
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let storage = |binding| bgl_entry(binding, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None });
-        let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[bgl_entry(0, vf, uniform_ty()), storage(1), storage(2), storage(3)] });
+        let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[bgl_entry(0, vf, uniform_ty()), storage(1), storage(2), storage(3), bgl_entry(4, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false })] });
         let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
@@ -411,9 +456,16 @@ impl Renderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shader"), source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()) });
         let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint8x4, 4 => Float32x4];
         let tattrs = wgpu::vertex_attr_array![5 => Float32x4];
+        // matriz de modelo por instancia (3 filas vec4, fila-mayor): ubicaciones 6, 7, 8
+        let iattrs = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 6 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 7 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 8 },
+        ];
         let vbufs = [
             wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs },
             wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &tattrs },
+            wgpu::VertexBufferLayout { array_stride: 48, step_mode: wgpu::VertexStepMode::Instance, attributes: &iattrs },
         ];
         let mk = |blend: Option<wgpu::BlendState>, depth_write: bool, list: bool, fmt: wgpu::TextureFormat| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -439,7 +491,8 @@ impl Renderer {
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
-                multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
+                // alpha-to-coverage en los materiales opacos/alpha-mask (bordes de hojas suaves con MSAA); el shader emite alfa=1 si no hay recorte
+                multisample: wgpu::MultisampleState { count: MSAA, alpha_to_coverage_enabled: blend.is_none(), ..Default::default() },
                 multiview: None,
                 cache: None,
             })
@@ -515,6 +568,7 @@ impl Renderer {
         });
         let (sky_pipeline, sky_pipeline_hdr) = (mk_sky(COLOR_FORMAT), mk_sky(bloom::HDR_FORMAT));
         let bloom = bloom::BloomPipes::new(&device, COLOR_FORMAT);
+        let ao = ao::AoPipes::new(&device);
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -556,7 +610,7 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
-            anisotropy_clamp: 8,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
         let wt = device.create_texture_with_data(
@@ -577,13 +631,15 @@ impl Renderer {
         let white = wt.create_view(&Default::default());
         let sky_cube = cubemap::sky_gradient_cube(&device, &queue);
         let timer = (!ts_features.is_empty()).then(|| GpuTimer {
-            qs: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("tiempo"), ty: wgpu::QueryType::Timestamp, count: 2 }),
-            resolve: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
-            read: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+            qs: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("tiempo"), ty: wgpu::QueryType::Timestamp, count: 6 }),
+            resolve: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 48, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
+            read: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 48, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
         });
         Ok(Self {
             timer,
             last_gpu_ms: Default::default(),
+            last_pass_ms: Default::default(),
+            anim_time: Default::default(),
             gpu_timing: Default::default(),
             device,
             queue,
@@ -592,6 +648,7 @@ impl Renderer {
             sky_pipeline,
             sky_pipeline_hdr,
             bloom,
+            ao,
             shadow_pipelines,
             prepass,
             opaque_nz,
@@ -686,7 +743,50 @@ impl Renderer {
         tangents.resize(verts.len(), [0.0; 4]);
         let tb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&tangents), usage: wgpu::BufferUsages::VERTEX });
         let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: idx.bytes(), usage: wgpu::BufferUsages::INDEX });
-        DrawMesh { vb, tb, ib, icount: idx.len() as u32, list: idx.is_list(), mat_bg, pal_buf, pal_bg, blend, skinned, palette, vertices: verts, casts_shadow: ex.casts_shadow }
+        let mut chunks = Vec::new();
+        if let (Idx::List(l), false) = (&idx, skinned) {
+            if l.len() >= CHUNK_MIN_INDICES {
+                let mut cells: std::collections::HashMap<(i32, i32), Vec<u32>> = Default::default();
+                for t in l.chunks_exact(3) {
+                    let c = (Vec3::from(verts[t[0] as usize].pos) + Vec3::from(verts[t[1] as usize].pos) + Vec3::from(verts[t[2] as usize].pos)) / 3.0;
+                    if c.is_finite() {
+                        cells.entry(((c.x / CHUNK_CELL).floor() as i32, (c.z / CHUNK_CELL).floor() as i32)).or_default().extend_from_slice(t);
+                    }
+                }
+                if cells.len() > 1 {
+                    let mut keys: Vec<_> = cells.keys().copied().collect();
+                    keys.sort();
+                    for k in keys {
+                        let ids = &cells[&k];
+                        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                        for &i in ids {
+                            let p = Vec3::from(verts[i as usize].pos);
+                            lo = lo.min(p);
+                            hi = hi.max(p);
+                        }
+                        let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(ids), usage: wgpu::BufferUsages::INDEX });
+                        let mut lod = Vec::new();
+                        if params[0] > 0.0 {
+                            for stride in [2usize, 4] {
+                                let sub: Vec<u32> = ids.chunks_exact(3).step_by(stride).flatten().copied().collect();
+                                lod.push((self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&sub), usage: wgpu::BufferUsages::INDEX }), sub.len() as u32));
+                            }
+                        }
+                        chunks.push(Chunk { ib, icount: ids.len() as u32, lod, lo, hi });
+                    }
+                }
+            }
+        }
+        let mut lod = Vec::new();
+        if let (Idx::List(l), false, true) = (&idx, skinned, ex.casts_shadow) {
+            if chunks.is_empty() && l.len() >= 900 {
+                for stride in [2usize, 4] {
+                    let sub: Vec<u32> = l.chunks_exact(3).step_by(stride).flatten().copied().collect();
+                    lod.push((self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&sub), usage: wgpu::BufferUsages::INDEX }), sub.len() as u32));
+                }
+            }
+        }
+        DrawMesh { vb, tb, ib, icount: idx.len() as u32, list: idx.is_list(), mat_bg, pal_buf, pal_bg, blend, skinned, palette, vertices: verts, casts_shadow: ex.casts_shadow, chunks, lod }
     }
 
     /// Extras neutros (sin normal/_RM/emisivo/entorno).
@@ -871,7 +971,7 @@ impl Renderer {
         let indices: Vec<u32> = if grid.indices.is_empty() { vec![0] } else { grid.indices };
         let sbuf = |data: &[u8]| d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("luces"), contents: data, usage: wgpu::BufferUsages::STORAGE });
         let (lbuf, rbuf, ibuf) = (sbuf(bytemuck::cast_slice(&gpu_lights)), sbuf(bytemuck::cast_slice(&ranges)), sbuf(bytemuck::cast_slice(&indices)));
-        let make_gbg = |ub: &wgpu::Buffer| {
+        let make_gbg = |ub: &wgpu::Buffer, aov: &wgpu::TextureView| {
             d.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.globals_bgl,
@@ -880,10 +980,16 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 1, resource: lbuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: rbuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: ibuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(aov) },
                 ],
             })
         };
         let horizon = if fog_on { env.fog_color } else { lt.sky_horizon };
+        // calidad (`look`): solo con luz y camino HDR; el cielo como luz usa los mismos colores que el fondo
+        let quality = if hdr && st.light { ex.post.quality } else { 0 };
+        let sky_sh = if quality & lighting::Q_IBL != 0 { lighting::sky_sh(horizon, lt.sky_zenith, [env.ground[0] * 0.6, env.ground[1] * 0.6, env.ground[2] * 0.6], lighting::SKY_GAIN / lt.exposure.max(1e-3)) } else { [[0.0; 4]; 9] };
+        let ao_on = quality & lighting::Q_AO != 0;
+        let shadow_lod = quality & lighting::Q_SHADOW_LOD != 0;
         let globals = Globals {
             viewproj: vp.to_cols_array_2d(),
             inv_viewproj: vp.inverse().to_cols_array_2d(),
@@ -903,13 +1009,18 @@ impl Renderer {
             amb_ground: [lt.ambient_ground[0], lt.ambient_ground[1], lt.ambient_ground[2], 0.0],
             sky_h: [horizon[0], horizon[1], horizon[2], 0.0],
             sky_z: [lt.sky_zenith[0], lt.sky_zenith[1], lt.sky_zenith[2], 0.0],
-            flags: [Stages { shadows, ..st }.bits(), hdr as u32, 0, 0],
+            flags: [Stages { shadows, ..st }.bits(), hdr as u32, quality, 0],
             light_info,
+            sh: sky_sh,
+            qp: [lighting::SOFT_SHADOW_TEXELS, lighting::SKY_GAIN, self.anim_time.get(), 0.0],
         };
         // Una paleta por instancia: todas las entradas = matriz de modelo (3x4 fila-mayor).
         let pals: Vec<Option<(wgpu::Buffer, wgpu::BindGroup)>> = insts
             .iter()
             .map(|i| {
+                if !i.model.draws.iter().any(|d| d.skinned) {
+                    return None;
+                }
                 let c = i.xf?.to_cols_array_2d();
                 let m: Mat3x4 = std::array::from_fn(|k| c[k % 4][k / 4]);
                 let data: Vec<f32> = (0..MAX_PALETTE).flat_map(|_| m).collect();
@@ -922,7 +1033,7 @@ impl Renderer {
         let dist = |i: usize| insts[i].xf.map_or(0.0, |x| x.w_axis.truncate().distance(cam.eye));
         order.sort_by(|&a, &b| dist(b).total_cmp(&dist(a)));
         let gbuf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&globals), usage: wgpu::BufferUsages::UNIFORM });
-        let gbg = make_gbg(&gbuf);
+        let gbg = make_gbg(&gbuf, &self.white);
         // Mapa de sombras (array de cascadas) y su bind group (el mudo cuando la etapa está apagada).
         let shadow_tex = shadows.then(|| {
             d.create_texture(&wgpu::TextureDescriptor {
@@ -948,7 +1059,8 @@ impl Renderer {
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let tdesc = |format, sc, usage| wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: sc, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] };
         let msaa = d.create_texture(&tdesc(scene_format, MSAA, wgpu::TextureUsages::RENDER_ATTACHMENT)).create_view(&Default::default());
-        let depth = d.create_texture(&tdesc(DEPTH_FORMAT, MSAA, wgpu::TextureUsages::RENDER_ATTACHMENT)).create_view(&Default::default());
+        let depth_tex = d.create_texture(&tdesc(DEPTH_FORMAT, MSAA, if ao_on { wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::RENDER_ATTACHMENT }));
+        let depth = depth_tex.create_view(&Default::default());
         let resolve = d.create_texture(&tdesc(COLOR_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING));
         // camino HDR: la escena se resuelve en `Rgba16Float` y el postproceso escribe en `resolve`
         let hdr_resolve = hdr.then(|| d.create_texture(&tdesc(scene_format, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)));
@@ -960,13 +1072,63 @@ impl Renderer {
         if let Some(t) = timer {
             enc.write_timestamp(&t.qs, 0);
         }
+        // visibilidad por instancia en la cámara (la caja de los casters con un margen); las opacas se agrupan por modelo
+        let main_vis: Vec<bool> = insts.iter().map(|i| i.model.caster_aabb.is_none_or(|(l, h)| i.xf.is_none() || !box_outside(&vp, i.xf.as_ref(), l - Vec3::splat(0.5), h + Vec3::splat(0.5), true))).collect();
+        let mut opaque_runs: Vec<usize> = order.iter().rev().copied().filter(|&ii| main_vis[ii]).collect();
+        opaque_runs.sort_by_key(|&ii| insts[ii].model as *const Model as usize);
+        let mut reps: std::collections::HashMap<*const Model, u32> = Default::default();
+        for i in insts {
+            *reps.entry(i.model as *const Model).or_default() += 1;
+        }
+        // buffer de instancias: matriz de modelo 3x4 de cada instancia (identidad si lleva paleta propia). Bloques: una copia por
+        // cascada (instancias visibles ordenadas por modelo), otra de las opacas visibles en cámara y otra de todas en orden de índice.
+        let mut idata: Vec<f32> = Vec::new();
+        let slot = |idata: &mut Vec<f32>, ii: usize| {
+            let m: Mat3x4 = match (insts[ii].xf, &pals[ii]) {
+                (Some(x), None) => {
+                    let c = x.to_cols_array_2d();
+                    std::array::from_fn(|k| c[k % 4][k / 4])
+                }
+                _ => skin::IDENTITY_3X4,
+            };
+            idata.extend_from_slice(&m);
+        };
+        let shadow_vis: Vec<Vec<usize>> = (0..lighting::CASCADES)
+            .map(|c| {
+                if shadow_tex.is_none() {
+                    return Vec::new();
+                }
+                let mut v: Vec<usize> = (0..insts.len()).filter(|&ii| cascade_sees(&casc_vp[c], &insts[ii])).collect();
+                v.sort_by_key(|&ii| insts[ii].model as *const Model as usize);
+                v
+            })
+            .collect();
+        let mut shadow_first = [0u32; lighting::CASCADES];
+        for c in 0..lighting::CASCADES {
+            shadow_first[c] = (idata.len() / 12) as u32;
+            for &ii in &shadow_vis[c] {
+                slot(&mut idata, ii);
+            }
+        }
+        let main_first = (idata.len() / 12) as u32;
+        for &ii in &opaque_runs {
+            slot(&mut idata, ii);
+        }
+        let single_first = (idata.len() / 12) as u32;
+        for ii in 0..insts.len() {
+            slot(&mut idata, ii);
+        }
+        if idata.is_empty() {
+            idata.extend_from_slice(&skin::IDENTITY_3X4);
+        }
+        let ibuf_inst = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("instancias"), contents: bytemuck::cast_slice(&idata), usage: wgpu::BufferUsages::VERTEX });
         // --- pasadas de sombra: una por cascada, con globals propios (viewproj = matriz de la luz)
         if let Some(t) = &shadow_tex {
             for c in 0..lighting::CASCADES {
                 let mut gl = globals;
                 gl.viewproj = casc_vp[c].to_cols_array_2d();
                 let buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&gl), usage: wgpu::BufferUsages::UNIFORM });
-                let bg = make_gbg(&buf);
+                let bg = make_gbg(&buf, &self.white);
                 let view = t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: c as u32, array_layer_count: Some(1), ..Default::default() });
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("cascada"),
@@ -981,22 +1143,68 @@ impl Renderer {
                 pass.set_bind_group(0, &bg, &[]);
                 for list in [false, true] {
                     pass.set_pipeline(&self.shadow_pipelines[list as usize]);
-                    for ii in 0..insts.len() {
-                        if !cascade_sees(&casc_vp[c], &insts[ii]) {
-                            continue;
-                        }
-                        for dm in insts[ii].model.draws.iter().filter(|x| x.casts_shadow && x.list == list) {
+                    pass.set_vertex_buffer(2, ibuf_inst.slice(..));
+                    let vis = &shadow_vis[c];
+                    let mut off = 0u32;
+                    for run in vis.chunk_by(|&a, &b| std::ptr::eq(insts[a].model, insts[b].model)) {
+                        let model = insts[run[0]].model;
+                        let lodc = if shadow_lod && reps[&(model as *const Model)] >= 16 { c } else { 0 };
+                        let first = shadow_first[c] + off;
+                        off += run.len() as u32;
+                        for dm in model.draws.iter().filter(|x| x.casts_shadow && x.list == list) {
                             pass.set_bind_group(1, &dm.mat_bg, &[]);
-                            pass.set_bind_group(2, pals[ii].as_ref().map_or(&dm.pal_bg, |p| &p.1), &[]);
                             pass.set_vertex_buffer(0, dm.vb.slice(..));
                             pass.set_vertex_buffer(1, dm.tb.slice(..));
-                            pass.set_index_buffer(dm.ib.slice(..), if list { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 });
-                            pass.draw_indexed(0..dm.icount, 0, 0..1);
+                            draw_run(&mut pass, dm, list, lodc, run, first, &pals, &|ii, lo, hi| !box_outside(&casc_vp[c], insts[ii].xf.as_ref(), lo, hi, false));
                         }
                     }
                 }
             }
         }
+        if let Some(t) = timer {
+            enc.write_timestamp(&t.qs, 2);
+        }
+        // con AO: la prepasada de profundidad va en su propia pasada para calcular el AO (y las sombras de contacto) antes del color
+        let split = ao_on && use_pre;
+        let mut ao_tex: Option<wgpu::Texture> = None;
+        if split {
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("prepasada"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &msaa, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Discard } })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &gbg, &[]);
+                for list in [false, true] {
+                    pass.set_pipeline(&self.prepass[hdr as usize][list as usize]);
+                    pass.set_vertex_buffer(2, ibuf_inst.slice(..));
+                    let mut off = 0u32;
+                    for run in opaque_runs.chunk_by(|&a, &b| std::ptr::eq(insts[a].model, insts[b].model)) {
+                        let first = main_first + off;
+                        off += run.len() as u32;
+                        for dm in insts[run[0]].model.draws.iter().filter(|x| x.blend == Blend::Opaque && x.list == list) {
+                            pass.set_bind_group(1, &dm.mat_bg, &[]);
+                            pass.set_vertex_buffer(0, dm.vb.slice(..));
+                            pass.set_vertex_buffer(1, dm.tb.slice(..));
+                            draw_run(&mut pass, dm, list, 0, run, first, &pals, &|ii, lo, hi| !box_outside(&vp, insts[ii].xf.as_ref(), lo, hi, true));
+                        }
+                    }
+                }
+            }
+            if let Some(t) = timer {
+                enc.write_timestamp(&t.qs, 5);
+            }
+            ao_tex = Some(self.ao.encode(d, &mut enc, &depth, &self.black, vp, cam.eye, cam.fov_y, (w, h), 1.0, quality & lighting::Q_GTAO != 0, to_sun, quality & lighting::Q_CONTACT != 0));
+            if let Some(t) = timer {
+                enc.write_timestamp(&t.qs, 4);
+            }
+        }
+        let ao_view = ao_tex.as_ref().map(|t| t.create_view(&Default::default()));
+        let gbg = match &ao_view {
+            Some(v) => make_gbg(&gbuf, v),
+            None => gbg,
+        };
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -1007,7 +1215,7 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations { load: if split { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) }, store: if ao_on && !split { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
                     stencil_ops: None,
                 }),
                 ..Default::default()
@@ -1018,18 +1226,20 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
             // prepasada de profundidad de los opacos (solo con luces: el coste por fragmento es alto)
-            if use_pre {
+            if use_pre && !split {
                 pass.set_bind_group(0, &gbg, &[]);
                 for list in [false, true] {
                     pass.set_pipeline(&self.prepass[hdr as usize][list as usize]);
-                    for &ii in order.iter().rev() {
-                        for dm in insts[ii].model.draws.iter().filter(|x| x.blend == Blend::Opaque && x.list == list) {
+                    pass.set_vertex_buffer(2, ibuf_inst.slice(..));
+                    let mut off = 0u32;
+                    for run in opaque_runs.chunk_by(|&a, &b| std::ptr::eq(insts[a].model, insts[b].model)) {
+                        let first = main_first + off;
+                        off += run.len() as u32;
+                        for dm in insts[run[0]].model.draws.iter().filter(|x| x.blend == Blend::Opaque && x.list == list) {
                             pass.set_bind_group(1, &dm.mat_bg, &[]);
-                            pass.set_bind_group(2, pals[ii].as_ref().map_or(&dm.pal_bg, |p| &p.1), &[]);
                             pass.set_vertex_buffer(0, dm.vb.slice(..));
                             pass.set_vertex_buffer(1, dm.tb.slice(..));
-                            pass.set_index_buffer(dm.ib.slice(..), if list { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 });
-                            pass.draw_indexed(0..dm.icount, 0, 0..1);
+                            draw_run(&mut pass, dm, list, 0, run, first, &pals, &|ii, lo, hi| !box_outside(&vp, insts[ii].xf.as_ref(), lo, hi, true));
                         }
                     }
                 }
@@ -1043,27 +1253,44 @@ impl Renderer {
                     } else {
                         pass.set_pipeline(&pipes[list as usize * 3 + mode as usize]);
                     }
-                    for &ii in &order {
+                    if mode == Blend::Opaque {
+                        pass.set_vertex_buffer(2, ibuf_inst.slice(..));
+                        let mut off = 0u32;
+                        for run in opaque_runs.chunk_by(|&a, &b| std::ptr::eq(insts[a].model, insts[b].model)) {
+                            let first = main_first + off;
+                            off += run.len() as u32;
+                            for dm in insts[run[0]].model.draws.iter().filter(|x| x.blend == mode && x.list == list) {
+                                pass.set_bind_group(1, &dm.mat_bg, &[]);
+                                pass.set_vertex_buffer(0, dm.vb.slice(..));
+                                pass.set_vertex_buffer(1, dm.tb.slice(..));
+                                draw_run(&mut pass, dm, list, 0, run, first, &pals, &|ii, lo, hi| !box_outside(&vp, insts[ii].xf.as_ref(), lo, hi, true));
+                            }
+                        }
+                        continue;
+                    }
+                    pass.set_vertex_buffer(2, ibuf_inst.slice(..));
+                    for &ii in order.iter().filter(|&&ii| main_vis[ii]) {
                         for dm in insts[ii].model.draws.iter().filter(|x| x.blend == mode && x.list == list) {
                             pass.set_bind_group(1, &dm.mat_bg, &[]);
-                            pass.set_bind_group(2, pals[ii].as_ref().map_or(&dm.pal_bg, |p| &p.1), &[]);
                             pass.set_vertex_buffer(0, dm.vb.slice(..));
                             pass.set_vertex_buffer(1, dm.tb.slice(..));
-                            pass.set_index_buffer(dm.ib.slice(..), if list { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 });
-                            pass.draw_indexed(0..dm.icount, 0, 0..1);
+                            draw_run(&mut pass, dm, list, 0, &[ii], single_first + ii as u32, &pals, &|ii, lo, hi| !box_outside(&vp, insts[ii].xf.as_ref(), lo, hi, true));
                         }
                     }
                 }
             }
         }
+        if let Some(t) = timer {
+            enc.write_timestamp(&t.qs, 3);
+        }
         if hdr_resolve.is_some() {
             let out = resolve.create_view(&Default::default());
-            self.bloom.encode(d, &mut enc, &rview, &self.black, &out, &ex.post, st.tonemap, (w, h));
+            self.bloom.encode(d, &mut enc, &rview, &self.black, &out, &ex.post, st.tonemap, None, (w, h));
         }
         if let Some(t) = timer {
             enc.write_timestamp(&t.qs, 1);
-            enc.resolve_query_set(&t.qs, 0..2, &t.resolve, 0);
-            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 16);
+            enc.resolve_query_set(&t.qs, 0..6, &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 48);
         }
         (enc, resolve)
     }
@@ -1096,15 +1323,58 @@ impl Renderer {
             let s = t.read.slice(..);
             s.map_async(wgpu::MapMode::Read, |r| r.expect("map_async"));
             d.poll(wgpu::Maintain::Wait);
-            let ticks: [u64; 2] = bytemuck::pod_read_unaligned(&s.get_mapped_range()[..16]);
+            let ticks: [u64; 6] = bytemuck::pod_read_unaligned(&s.get_mapped_range()[..48]);
             t.read.unmap();
-            self.last_gpu_ms.set(Some(ticks[1].saturating_sub(ticks[0]) as f32 * self.queue.get_timestamp_period() / 1e6));
+            let k = self.queue.get_timestamp_period() / 1e6;
+            let dt = |a: usize, b: usize| ticks[b].saturating_sub(ticks[a]) as f32 * k;
+            self.last_gpu_ms.set(Some(dt(0, 1)));
+            let ao_ms = if ticks[4] >= ticks[5] && ticks[5] > 0 { dt(5, 4) } else { 0.0 };
+            self.last_pass_ms.set([dt(0, 2), dt(2, 3) - ao_ms, ao_ms, dt(3, 1).max(0.0)]);
         }
         let mut img = Vec::with_capacity((row * h) as usize);
         for r in 0..h as usize {
             img.extend_from_slice(&data[r * padded as usize..r * padded as usize + row as usize]);
         }
         img
+    }
+}
+
+/// Dibuja una malla entera (o los trozos que `visible` acepte) con las instancias `inst`.
+fn draw_mesh<'a>(pass: &mut wgpu::RenderPass<'a>, dm: &'a DrawMesh, list: bool, lod: usize, inst: std::ops::Range<u32>, visible: impl Fn(Vec3, Vec3) -> bool) {
+    if dm.chunks.is_empty() {
+        if lod > 0 && !dm.lod.is_empty() {
+            let l = &dm.lod[(lod - 1).min(dm.lod.len() - 1)];
+            pass.set_index_buffer(l.0.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..l.1, 0, inst);
+            return;
+        }
+        pass.set_index_buffer(dm.ib.slice(..), if list { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 });
+        pass.draw_indexed(0..dm.icount, 0, inst);
+        return;
+    }
+    for c in &dm.chunks {
+        if visible(c.lo, c.hi) {
+            let (ib, n) = if lod > 0 && !c.lod.is_empty() { let l = &c.lod[(lod - 1).min(c.lod.len() - 1)]; (&l.0, l.1) } else { (&c.ib, c.icount) };
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..n, 0, inst.clone());
+        }
+    }
+}
+
+type Pal = Option<(wgpu::Buffer, wgpu::BindGroup)>;
+
+/// Dibuja una malla para todas las instancias de `run` (mismo modelo; sus matrices están en `first..` del buffer de instancias):
+/// un solo dibujo con instancias, salvo mallas partidas en trozos o con paleta propia, que van instancia a instancia.
+#[allow(clippy::too_many_arguments)]
+fn draw_run<'a>(pass: &mut wgpu::RenderPass<'a>, dm: &'a DrawMesh, list: bool, lod: usize, run: &[usize], first: u32, pals: &'a [Pal], cull: &dyn Fn(usize, Vec3, Vec3) -> bool) {
+    if pals[run[0]].is_some() || !dm.chunks.is_empty() {
+        for (k, &ii) in run.iter().enumerate() {
+            pass.set_bind_group(2, pals[ii].as_ref().map_or(&dm.pal_bg, |p| &p.1), &[]);
+            draw_mesh(pass, dm, list, lod, first + k as u32..first + k as u32 + 1, |lo, hi| cull(ii, lo, hi));
+        }
+    } else {
+        pass.set_bind_group(2, &dm.pal_bg, &[]);
+        draw_mesh(pass, dm, list, lod, first..first + run.len() as u32, |_, _| true);
     }
 }
 

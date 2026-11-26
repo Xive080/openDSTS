@@ -23,6 +23,7 @@ fn main() {
     println!("GPU: {}", r.adapter_name);
     let base = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
     let mut map = map::load_map(&mut r, &mut assets, &world, base);
+    let a = map.args_with_look(&a);
     let opts = FrameOpts::from_cli(&a);
     if opts.night {
         map.env.night();
@@ -44,6 +45,7 @@ fn main() {
     println!("{} instancias, {} modelos, {} triángulos de colisión, {} spawns, {} triggers", map.instances.len(), map.models.len(), map.col_indices.len() / 3, map.spawns.len(), map.triggers.len());
     let lights = opts.collect(&map.lights, 40.0, |x, z| map.ground(x, z));
     println!("{} luces, bloom {}", lights.len(), if opts.post.bloom { format!("{:.2}", opts.post.intensity) } else { "off".into() });
+    r.anim_time.set(opt(&a, "--time").map_or(0.0, |s| s.parse().unwrap()));
     let img = r.render_scene_ex(&map.render_instances(), &map.env, &map.camera(), w, h, &Extras { lights: &lights, post: opts.post, tiles: opts.tiles });
     std::fs::write(&out, encode_png(w, h, &img)).unwrap();
     println!("escrito {out}");

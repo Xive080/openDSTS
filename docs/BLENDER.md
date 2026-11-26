@@ -64,12 +64,25 @@ flatpak run --user --filesystem=/home/deck/DSTS-engine org.blender.Blender -b -P
 ### Compatibilidad con el cargador y el render (verificado)
 `gltf_info` carga los 5 GLB sin cambios en `crates/gltf` (normales, tangentes, UV0, 2 texturas por material). Limitaciones restantes: sin `KHR_texture_transform` (por eso las UV se escriben ya en metros), metal/rugosidad solo como constantes (se podría empaquetar una textura ORM), sin oclusión ni vértice-color en el render, un único UV set. Con `render_gltf` conviene `--no-fog --no-bloom` para ver los colores reales del modelo.
 
-## Mapa completo replicando una foto (tools/blender/make_map.py + photo_ref.py)
+## Mapa completo replicando una foto (tools/blender: build_map.py, make_map.py, photo_ref.py, obj_*.py)
+
+### Construir el mapa entero
 ```
-flatpak run --user --filesystem=/home/deck/DSTS-engine --filesystem=/home/deck/DSTS-textures --filesystem=/home/deck/.claude/uploads \
-  org.blender.Blender -b -P /home/deck/DSTS-engine/tools/blender/make_map.py -- [ref=foto.webp out=carpeta dmap=ruta ppm=48 only=terrain|props|forest|dmap]
+python3 /home/deck/DSTS-engine/tools/blender/build_map.py [--steps terrain,objects,strip,slim,dmap] [--only obj_bano,obj_plaza] [--jobs 2]
 ```
-- Genera `claro_terreno.glb` (suelo horneado, agua, pared de roca, rocas d07cliff, `COL_terreno`/`COL_pared`), `claro_casas.glb` (casas, bano, jardineras, `COL_*`) y `claro_bosque.glb` (arboles del juego con LOD + `COL_troncos`) en `/home/deck/DSTS-textures/maps/` (FUERA del repo: llevan texturas del juego y de la foto) y escribe `crates/world/examples/maps/claro_completo.dmap` (referencias relativas; si los GLB estan en otra carpeta, edita la ruta o usa `out=`).
-- Calibracion de camara (photo_ref.py): pitch 35 (relacion de ejes de los discos/tapa), fov 35, dist 18 (escala supuesta: 55 px/m; la escala real es indeterminada con una sola foto). Capturas Norte: `render_map ... --size 751x625 --cam 0,35,18,35,0,0,-18.8`; Sur: `--cam 0,35,18,35,0,0,0`.
-- Las mascaras de color de la foto (agua, plaza, tierra, arboles) se rectifican al suelo; plaza y huerto se hornean con los pixeles de la foto; las casas salen de esquinas medidas a mano (`MEASURE`); los arboles son discos sobre la mascara de arboles.
-- Superposicion: se genero con un script de Blender (mezcla 50 % + bordes) en `/home/deck/.claude/jobs/05277c64/tmp/render/claro_completo_superposicion_{N,S}.png`.
+Python estandar (sin numpy); lanza Blender headless (flatpak) por paso, en este orden (unos 2 min en total):
+1. `terrain`: `make_map.py only=terrain` -> `maps/claro_terreno.glb` (suelo horneado procedural: hierba y tierra con ruido, la foto solo da mascaras; `COL_terreno`/`COL_pared`). Va primero: plaza, estanque y acantilado leen su altura.
+2. `objects`: `obj_*.py` (arboles, plaza, acantilado, estanque, caseta_negra, casa_beige, cobertizo, bano, losa, vallas, jardineras, huerto) -> `maps/obj/*.glb`, `claro_bosque.glb`, `claro_vegetacion.glb`. Cada script emite por stdout bloques `entity ...` (`photo_ref.emit_entity`); se guardan en `maps/_build_logs/*.log`.
+3. `strip`: `obj_strip_nodes.py` vacia agua/pared_roca/roca_ del terreno si los hubiera (no-op con el terreno nuevo).
+4. `slim`: `glb_slim.py` reduce texturas por rol (albedo/normal/ORM, topes en `build_map.SLIM`) y las recodifica a JPEG sin alfa (PNG con alfa). El cargador (crate `gltf` + `image` con png y jpeg) lee ambos. Total del mapa ~330 MB -> ~100 MB (GLB de 34-57 MB -> 2-13 MB).
+5. `dmap`: `dmap_merge.py` fusiona los bloques emitidos en `claro_completo.dmap` (fichero FUENTE: nunca se reescribe entero; reemplaza en sitio por nombre, anade antes de `entity inicio spawn`, quita la entidad antigua `casas`) y actualiza la camara.
+`make_map.py` solo se usa para el terreno. `write_dmap()` ya no reescribe un .dmap existente (solo las lineas de camara; `init_dmap=1` lo crea de cero). Las rutas antiguas (agua, pared_roca, rocas, casas, bosque con hojas alfa) requieren `legacy=1` y no forman parte del pipeline.
+
+### Calibracion de camara (photo_ref.py)
+`CAM = pitch 37, fov 19.5, dist 33`, `ZN = -17.7` (escala supuesta 55 px/m). Sale de: verticales inclinadas ~0.13 a 250 px del centro (punto de fuga ~2000 px), relacion de elipse de la tapa 0.60 (depresion ~37 grados) y solape N/S. Capturas: Norte `render_map ... --size 751x625 --cam 0,37,33,19.5,0,0,-17.7`; Sur `--cam 0,37,33,19.5,0,0,0`.
+Mediciones hechas con la camara v1 (pitch 35, fov 35, dist 18) se migran con `photo_ref.remap_old(x, z, half)` (proyecta con v1 y desproyecta con la actual); una caja rigida se reajusta por minimos cuadrados con `fitbox.py`. Cambiar `CAM` y relanzar `build_map.py` rederiva posiciones y giros.
+
+### Notas
+- El agua del estanque esta en y=-0.45 (`WATER_Y`); el talud del terreno se tine de roca para formar el borde.
+- Las mascaras de color de la foto (agua, plaza, tierra, objetos) se rectifican al suelo; la plaza se hornea con alfa y deja ver la arena procedural del terreno.
+- Sin el flag `legacy`, la hierba usa `grass=0.29,0.375,0.135` y la tierra `DIRT_ALB` (ver make_map.py).

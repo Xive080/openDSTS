@@ -23,17 +23,19 @@ pub struct Post {
     pub saturation: f32,
     pub contrast: f32,
     pub tint: [f32; 3],
+    /// Máscara de calidad (`lighting::Q_*`): 1 SSAO, 2 IBL del cielo, 4 sombras suaves, 8 tonemap filmic + gradación de la foto. 0 = aspecto clásico.
+    pub quality: u32,
 }
 
 impl Default for Post {
     fn default() -> Self {
-        Post { bloom: true, intensity: 0.30, threshold: 1.0, knee: 0.5, saturation: 1.0, contrast: 1.0, tint: [1.0; 3] }
+        Post { bloom: true, intensity: 0.30, threshold: 1.0, knee: 0.5, saturation: 1.0, contrast: 1.0, tint: [1.0; 3], quality: 0 }
     }
 }
 
 impl Post {
     /// Sin postproceso: camino LDR original (sin pasar por HDR).
-    pub const OFF: Post = Post { bloom: false, intensity: 0.0, threshold: 1.0, knee: 0.5, saturation: 1.0, contrast: 1.0, tint: [1.0; 3] };
+    pub const OFF: Post = Post { bloom: false, intensity: 0.0, threshold: 1.0, knee: 0.5, saturation: 1.0, contrast: 1.0, tint: [1.0; 3], quality: 0 };
 
     /// ¿Hay gradación no neutra?
     pub fn graded(&self) -> bool {
@@ -41,7 +43,7 @@ impl Post {
     }
     /// ¿Hace falta el camino HDR?
     pub fn needs_hdr(&self) -> bool {
-        self.bloom || self.graded()
+        self.bloom || self.graded() || self.quality != 0
     }
     /// Banderas: `--no-bloom`, `--bloom x` (intensidad), `--bloom-threshold x`, `--bloom-knee x`, `--saturation x`,
     /// `--contrast x`, `--tint r,g,b`.
@@ -66,6 +68,9 @@ impl Post {
         }
         if let Some(v) = num("--contrast") {
             self.contrast = v;
+        }
+        if let Some(v) = num("--quality") {
+            self.quality = v.max(0.0) as u32;
         }
         if let Some(t) = val("--tint") {
             let v: Vec<f32> = t.split(',').filter_map(|x| x.parse().ok()).collect();
@@ -113,6 +118,7 @@ impl BloomPipes {
                 tex(1),
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: f, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
                 tex(3),
+                tex(4),
             ],
         });
         let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
@@ -143,13 +149,13 @@ impl BloomPipes {
 
     /// Codifica bloom + composición: lee `scene` (HDR, `w`x`h`) y escribe en `out`. `dummy` es una textura negra
     /// que se usa como "bloom" cuando solo hay gradación.
-    pub(crate) fn encode(&self, d: &wgpu::Device, enc: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, dummy: &wgpu::TextureView, out: &wgpu::TextureView, post: &Post, tone: bool, (w, h): (u32, u32)) {
+    pub(crate) fn encode(&self, d: &wgpu::Device, enc: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, dummy: &wgpu::TextureView, out: &wgpu::TextureView, post: &Post, tone: bool, ao: Option<&wgpu::TextureView>, (w, h): (u32, u32)) {
         let uni = |src_size: (u32, u32), up_scale: f32| {
             let u = PU {
                 a: [post.threshold, post.knee.max(1e-3), if post.bloom { post.intensity } else { 0.0 }, tone as u32 as f32],
-                b: [post.saturation, post.contrast, up_scale, 0.0],
-                tint: [post.tint[0], post.tint[1], post.tint[2], 0.0],
-                texel: [1.0 / src_size.0 as f32, 1.0 / src_size.1 as f32, 0.0, 0.0],
+                b: [post.saturation, post.contrast, up_scale, ao.is_some() as u32 as f32],
+                tint: [post.tint[0], post.tint[1], post.tint[2], (post.quality & 8 != 0) as u32 as f32],
+                texel: [1.0 / src_size.0 as f32, 1.0 / src_size.1 as f32, (post.quality & 2048 != 0) as u32 as f32, (post.quality & 8192 != 0) as u32 as f32],
             };
             d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM })
         };
@@ -162,6 +168,7 @@ impl BloomPipes {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(scn) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(ao.unwrap_or(dummy)) },
                 ],
             })
         };

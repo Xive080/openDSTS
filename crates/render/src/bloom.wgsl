@@ -2,8 +2,10 @@
 struct P {
     // x umbral, y rodilla, z intensidad del bloom, w 1 = filmic / 0 = recorte
     a: vec4<f32>,
-    // x saturación, y contraste, z escala de la subida, w sin usar
+    // x saturación, y contraste, z escala de la subida, w 1 = multiplicar por el AO
+
     b: vec4<f32>,
+    // rgb tinte, w 1 = tonemap filmic calibrado + gradación de la foto
     tint: vec4<f32>,
     // 1 / tamaño de la textura fuente
     texel: vec4<f32>,
@@ -12,6 +14,7 @@ struct P {
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var scene: texture_2d<f32>;
+@group(0) @binding(4) var aotex: texture_2d<f32>;
 
 struct O { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex
@@ -76,16 +79,94 @@ fn filmic(x: vec3<f32>) -> vec3<f32> {
     return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// ---- tonemap filmic calibrado + gradación (calidad 8). Curva ACES-fit aplicada a la luminancia (conserva el tono y la
+// saturación) mezclada con la curva por canal (rolloff a blanco en las luces); toe suave para sombras limpias.
+fn filmic_cal(c: vec3<f32>) -> vec3<f32> {
+    let l = max(luma(c), 1e-5);
+    let lt = filmic(vec3<f32>(l)).x;
+    var keep = c * (lt / l);
+    let m = max(keep.r, max(keep.g, keep.b));
+    if (m > 1.0) { keep = mix(keep / m, vec3<f32>(lt), clamp((m - 1.0) * 0.6, 0.0, 1.0)); }
+    return clamp(mix(filmic(c), keep, 0.55), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn rgb2hsv(c: vec3<f32>) -> vec3<f32> {
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    let d = mx - mn;
+    var h = 0.0;
+    if (d > 1e-5) {
+        if (mx == c.r) { h = ((c.g - c.b) / d) / 6.0; }
+        else if (mx == c.g) { h = (2.0 + (c.b - c.r) / d) / 6.0; }
+        else { h = (4.0 + (c.r - c.g) / d) / 6.0; }
+        h = fract(h);
+    }
+    return vec3<f32>(h, select(0.0, d / mx, mx > 1e-5), mx);
+}
+fn hsv2rgb(c: vec3<f32>) -> vec3<f32> {
+    let k = vec3<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0);
+    let p = abs(fract(vec3<f32>(c.x) + k) * 6.0 - vec3<f32>(3.0));
+    return c.z * mix(vec3<f32>(1.0), clamp(p - vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(1.0)), c.y);
+}
+// Paleta de la foto: hierba oliva apagada (verde -> amarillo, menos saturado, algo más claro/seco) y agua azul petróleo
+// (azul -> verdeazulado, más oscuro). Ajustado midiendo medias de clase foto vs. motor (ver informe).
+const GAIN: vec3<f32> = vec3<f32>(0.89, 0.865, 0.745);
+const LIFT: vec3<f32> = vec3<f32>(0.010, 0.012, 0.016);
+// multiplicadores (espacio de pantalla) aplicados solo a los tonos verdes / azul-cian
+const GR_TINT: vec3<f32> = vec3<f32>(0.92, 0.94, 0.85);
+const WA_TINT: vec3<f32> = vec3<f32>(0.70, 0.865, 0.90);
+fn grade_photo(lin: vec3<f32>) -> vec3<f32> {
+    var g = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+    g = g * GAIN + LIFT * (1.0 - g);
+    let h = rgb2hsv(clamp(g, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let wg = smoothstep(0.14, 0.20, h.x) * (1.0 - smoothstep(0.38, 0.46, h.x)) * smoothstep(0.05, 0.25, h.y);
+    let wb = smoothstep(0.46, 0.52, h.x) * (1.0 - smoothstep(0.66, 0.74, h.x)) * smoothstep(0.05, 0.25, h.y);
+    g = g * mix(vec3<f32>(1.0), GR_TINT, wg) * mix(vec3<f32>(1.0), WA_TINT, wb);
+    return pow(max(g, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+// AgX (Sobotka; aproximación polinómica de Wrensch): alternativa al filmic, activada con el bit 8192
+const AGX_IN = mat3x3<f32>(vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051), vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336), vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104));
+const AGX_OUT = mat3x3<f32>(vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438), vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241), vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116));
+fn agx_curve(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+fn agx(c0: vec3<f32>) -> vec3<f32> {
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    var c = AGX_IN * max(c0, vec3<f32>(1e-6));
+    c = clamp(log2(c), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    c = (c - vec3<f32>(min_ev)) / (max_ev - min_ev);
+    c = AGX_OUT * agx_curve(c);
+    return pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+}
+
 @fragment
 fn fs_composite(o: O) -> @location(0) vec4<f32> {
-    let hdr = textureSampleLevel(scene, samp, o.uv, 0.0).rgb;
+    var hdr = textureSampleLevel(scene, samp, o.uv, 0.0).rgb;
+    if (p.b.w > 0.5) { hdr = hdr * textureSampleLevel(aotex, samp, o.uv, 0.0).r; }
     let bl = textureSampleLevel(src, samp, o.uv, 0.0).rgb;
     var c = hdr + bl * p.a.z;
-    if (p.a.w > 0.5) { c = filmic(c); } else { c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)); }
+    let grade = p.tint.w > 0.5;
+    if (p.a.w > 0.5) {
+        if (p.texel.w > 0.5) { c = agx(c * 1.15); } else if (grade) { c = filmic_cal(c); } else { c = filmic(c); }
+    } else { c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)); }
+    if (grade) { c = grade_photo(c); }
     // gradación (en espacio de pantalla): saturación, contraste alrededor del gris medio, tinte
     let l = luma(c);
     c = mix(vec3<f32>(l), c, p.b.x);
     c = (c - vec3<f32>(0.5)) * p.b.y + vec3<f32>(0.5);
     c = c * p.tint.rgb;
+    if (p.texel.z > 0.5) {
+        // viñeteado leve y dithering triangular (evita bandas en degradados oscuros)
+        let q = o.uv * 2.0 - vec2<f32>(1.0);
+        let vg = 1.0 - 0.16 * smoothstep(0.35, 1.45, dot(q * vec2<f32>(0.9, 1.0), q * vec2<f32>(0.9, 1.0)));
+        c = c * vg;
+        let px = o.pos.xy;
+        let n1 = fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
+        let n2 = fract(52.9829189 * fract(dot(px + vec2<f32>(17.0, 31.0), vec2<f32>(0.06711056, 0.00583715))));
+        c = c + vec3<f32>((n1 + n2 - 1.0) * (1.0 / 255.0) * 0.5);
+    }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

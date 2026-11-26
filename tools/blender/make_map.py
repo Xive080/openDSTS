@@ -7,7 +7,7 @@ Claves: tex=/home/deck/DSTS-textures  out=/home/deck/DSTS-textures/maps  ref=<fo
         ppm=48 (px/m del suelo horneado)  seed=7  only=terrain|props|forest|dmap
 Salidas (FUERA del repo: llevan texturas del juego y de la foto): claro_terreno.glb, claro_casas.glb, claro_bosque.glb.
 
-Metodo (1:1 en espacio de imagen): camara calibrada (tools/blender/photo_ref.py: pitch 35, fov 35, dist 18 = escala supuesta);
+Metodo (1:1 en espacio de imagen): camara calibrada (tools/blender/photo_ref.py: ver photo_ref.CAM: pitch 37, fov 19,5, dist 33 = escala supuesta 55 px/m);
 las mascaras de color de la foto (agua, plaza, tierra, arboles) se rectifican al plano del suelo; la plaza (circuitos, tapa,
 discos) y el huerto se hornean con los pixeles de la foto rectificados; casas/jardineras se colocan por interseccion de rayos
 con las esquinas medidas a mano (tabla MEASURE); arboles = discos greedy sobre la mascara de arboles.
@@ -33,11 +33,13 @@ TEX = ARGS.get("tex", "/home/deck/DSTS-textures")
 OUT = ARGS.get("out", "/home/deck/DSTS-textures/maps")
 REF = ARGS.get("ref", "/home/deck/.claude/uploads/05277c64-bdc4-43b0-91e1-95442a9ed3e9/768fc779-image.webp")
 DMAP = ARGS.get("dmap", "/home/deck/DSTS-engine/crates/world/examples/maps/claro_completo.dmap")
-PPM = int(ARGS.get("ppm", 48))
+PPM = int(ARGS.get("ppm", 96))
 SEED = int(ARGS.get("seed", 7))
 ONLY = ARGS.get("only", "")
+LEGACY = ARGS.get("legacy", "0") == "1"      # 1: agua/pared_roca/rocas/casas/bosque antiguos (ya sustituidos por obj_estanque/obj_acantilado/obj_*.py/obj_arboles.py)
 TILE_M = 2.0            # metros por repeticion de la hierba (escala del mapa: casas de ~2,5 m)
-ZN = -18.8              # objetivo de la captura Norte (la Sur apunta a z=0); ver informe de calibracion
+GAIN = np.array([float(v) for v in ARGS.get("gain", "1,1,1").split(",")], np.float32)   # de-lit: albedo = foto * gain
+ZN = PR.ZN              # objetivo z de la captura Norte (la Sur apunta a z=0); ver photo_ref.py / docs/BLENDER.md
 os.makedirs(OUT, exist_ok=True)
 
 def B(v):
@@ -196,8 +198,15 @@ def add_obj(name, me, col):
     return o
 
 
+# Color de la hierba (albedo; el motor la ilumina): oliva apagado. Media objetivo medida en la foto ~(100,115,72)/255 una vez iluminada.
+GRASS_ALB = np.array([float(v) for v in ARGS.get("grass", "0.29,0.375,0.135").split(",")], np.float32)
+DIRT_ALB = np.array([float(v) for v in ARGS.get("dirt", "0.66,0.50,0.40").split(",")], np.float32)   # arena/tierra rosada de la foto (157,132,104)/255 -> de-lit
+
+
 def grass_tile():
-    g = pool(load_png("grass_01_c")[..., :3], 2) * np.array([1.7, 1.8, 1.3], np.float32)
+    """Textura de hierba del juego reescalada a la media oliva GRASS_ALB (solo la usa la ladera exterior)."""
+    g = pool(load_png("grass_01_c")[..., :3], 2)
+    g = g / np.maximum(g.mean((0, 1)), 1e-3) * GRASS_ALB
     return np.clip(g, 0, 1)
 
 
@@ -464,6 +473,7 @@ def quat_y(deg):
 # ---------------------------------------------------------------------------------------------------------------
 NZ = [Noise(SEED + 31 * i) for i in range(6)]
 WATER_Y = -0.12
+WATER_PLANE = -0.45      # altura de la superficie del estanque (obj_estanque.WATER_Y): el agua queda por debajo del suelo -> el borde de roca se ve sobre ella
 SEAM_ROW = 520        # filas >= 560 de la captura N se toman de la S
 
 
@@ -481,17 +491,35 @@ class Photo:
         self.cls = {}
         for h, im in self.half.items():
             c = PR.classes(im)
+            r, g, b = [im[..., i] * 255 for i in range(3)]
             gray_b = PR.box_blur(c["gray"], 12)
             plaza = (gray_b > 0.36).astype(np.float32)
             plaza_core = gray_b > 0.55
-            dirt = (PR.box_blur(c["dirt"], 4) > 0.42) & ~plaza_core
+            if h == "N":
+                plaza[:480] = 0          # en la captura N la plaza solo asoma por abajo; lo gris de arriba es el bano/losa/puerta
+                plaza_core[:480] = False
+                gray_b[:480] = 0
+            dirt = (PR.box_blur(c["dirt"], 4) > 0.30) & ~plaza_core
             water = PR.box_blur(c["water"], 3) > 0.5
             tree = PR.box_blur(c["tree"], 5) > 0.62
             field = np.zeros_like(plaza, bool)
             if h == "N":
                 field[138:205, 178:315] = True
                 field &= (PR.box_blur(c["dirt"], 3) > 0.25) | (c["lum"] < 140)
-            self.cls[h] = dict(plaza=PR.box_blur(plaza, 2), dirt=PR.box_blur(dirt.astype(np.float32), 2), water=PR.box_blur(water.astype(np.float32), 2),
+            nong = PR.box_blur((PR.box_blur(c["tree"], 5) > 0.45).astype(np.float32), 6) > 0.15
+            if h == "N":
+                nong[186:430, 0:472] = True       # casas, baño y cobertizo (se cubren con su propia geometria)
+                nong[:54, 330:] = True            # pared de roca
+                nong[field] = False if False else nong[field]
+            if h == "S":
+                nong[:70] = nong[:70]
+            objm = np.zeros_like(plaza, bool)           # objetos de la foto que NO son suelo (se sustituyen por geometria): sin tierra/plaza horneada ahi
+            if h == "N":
+                objm[140:432, 0:472] = True               # bano, caseta, casa, cobertizo, huerto, vallas, losa
+                objm[140:245, 400:570] = True             # jardineras
+                objm[:56, 330:] = True                    # pared de roca
+            line = ((r - b) > 20) & (c["lum"] > 118) & (gray_b > 0.30)
+            self.cls[h] = dict(objm=PR.box_blur(objm.astype(np.float32), 3), line=PR.box_blur(line.astype(np.float32), 1), nong=PR.box_blur(nong.astype(np.float32), 3), plaza=PR.box_blur(plaza, 2), dirt=PR.box_blur(dirt.astype(np.float32), 2), water=PR.box_blur(water.astype(np.float32), 2),
                                tree=tree, field=field)
         # extension del mundo visible
         pts = []
@@ -509,7 +537,7 @@ class Photo:
         z0 = math.floor(self.z0) - 1.0
         z1 = math.ceil(self.z1) + 1.0
         nx, nz = int((x1 - x0) * ppm), int((z1 - z0) * ppm)
-        out = {k: np.zeros((nz, nx), np.float32) for k in ("plaza", "dirt", "water", "field", "valid")}
+        out = {k: np.zeros((nz, nx), np.float32) for k in ("plaza", "dirt", "water", "field", "valid", "nong", "line", "objm")}
         out["rgb"] = np.zeros((nz, nx, 3), np.float32)
         xs = x0 + (np.arange(nx) + 0.5) / ppm
         for r0 in range(0, nz, 256):
@@ -526,12 +554,16 @@ class Photo:
                     use &= v < SEAM_ROW
                 else:
                     use &= v > 4
-                for k in ("plaza", "dirt", "water"):
+                for k in ("plaza", "dirt", "nong", "line", "objm"):
                     a, ok = PR.sample_half(self.cls[h][k], u, v)
                     out[k][sl][use] = a[use]
+                # el agua se rectifica al plano de la superficie (WATER_PLANE), no al suelo: los bordes de la orilla quedan donde la foto los ve
+                (pw, _) = PR.project(Pw + np.array([0.0, WATER_PLANE, 0.0]), cam_target(h))
+                a, ok = PR.sample_half(self.cls[h]["water"], pw[..., 0], pw[..., 1])
+                out["water"][sl][use] = a[use]
                 a, ok = PR.sample_half(self.cls[h]["field"].astype(np.float32), u, v)
                 out["field"][sl][use] = a[use]
-                a, ok = PR.sample_half(self.half[h], u, v)
+                a = PR.bilinear(self.half[h], u, v)
                 out["rgb"][sl][use] = a[use]
                 out["valid"][sl][use] = 1
                 got |= use
@@ -602,51 +634,106 @@ def normal_of(x, z, e=0.25):
 # ---------------------------------------------------------------------------------------------------------------
 # Suelo horneado
 # ---------------------------------------------------------------------------------------------------------------
+def lowpass(a, rad):
+    return np.stack([PR.box_blur(a[..., i], rad) for i in range(a.shape[-1])], -1)
+
+
+def grass_albedo(X, Z):
+    """Hierba procedural (albedo): oliva apagado, desviacion de luminancia ~16 % repartida en 4 escalas (parches 6 m, matas 1 m,
+    mechones 10 cm, brizna 2-4 cm con orientacion aleatoria), parches secos suaves (ocre apagado) y deriva de matiz. Sin amarillos saturados."""
+    v1 = fbm(X / 7.0, Z / 7.0, 0, 3) - 0.5
+    v2 = fbm(X / 1.1, Z / 1.1, 2, 3) - 0.5
+    v3 = fbm(X / 0.11, Z / 0.11, 3, 2) - 0.5
+    f1 = NZ[5](X / 0.017, Z / 0.017) - 0.5               # grano de 1-2 texeles (isotropo como la foto)
+    f2 = NZ[4](X / 0.011, Z / 0.013) - 0.5
+    f3 = NZ[1](X / 0.034 + 7.3, Z / 0.031 - 3.1) - 0.5
+    speck = sstep2(0.80, 0.97, NZ[3](X / 0.016 + 11.1, Z / 0.016)) * 0.55       # puntas de brizna secas/claras
+    lum = 1.0 + 0.20 * v1 + 0.22 * v2 + 0.34 * v3 + 1.25 * f1 + 1.05 * f2 + 0.6 * f3 + speck * 1.8
+    blade = f2
+    hue = (fbm(X / 4.0, Z / 4.0, 1, 2) - 0.5)
+    col = GRASS_ALB[None, None, :] * lum[..., None]
+    col[..., 0] *= 1 + 0.10 * hue
+    col[..., 2] *= 1 - 0.10 * hue
+    dry = sstep2(0.58, 0.82, fbm(X / 3.2, Z / 3.2, 4, 3)) * 0.40            # parches secos suaves
+    dry_col = np.array([0.40, 0.37, 0.21], np.float32)[None, None, :] * (0.9 + 0.2 * f1[..., None])
+    col = col + (dry_col - col) * dry[..., None]
+    return col
+
+
+def dirt_albedo(X, Z):
+    """Arena/tierra rosada procedural: grano fino + guijarros + manchas, color medido en la foto (157,132,104)."""
+    v1 = fbm(X / 2.5, Z / 2.5, 0, 3) - 0.5
+    v2 = fbm(X / 0.35, Z / 0.35, 2, 3) - 0.5
+    f1 = NZ[5](X / 0.03, Z / 0.03) - 0.5
+    f2 = NZ[3](X / 0.012, Z / 0.012) - 0.5
+    peb = sstep2(0.66, 0.8, NZ[4](X / 0.07, Z / 0.07))                      # guijarros claros
+    lum = 1.0 + 0.26 * v1 + 0.22 * v2 + 0.30 * f1 + 0.22 * f2
+    col = DIRT_ALB[None, None, :] * lum[..., None]
+    col = col + (np.array([0.78, 0.66, 0.55], np.float32)[None, None, :] - col) * (0.30 * peb[..., None])
+    col[..., 1] *= 1 + 0.06 * v1
+    return col
+
+
 def bake_ground():
+    """Suelo del claro: hierba y arena PROCEDURALES (detalle fino, sin pixeles de la foto) con las mascaras de la foto
+    (plaza, tierra) rectificadas; la plaza horneada es solo la base bajo plaza.glb. Las zonas con objetos proyectados en la foto
+    (casas, bano, huerto, jardineras, vallas, losa) quedan como hierba: ya no se cuelan restos aplanados."""
     m = W.m
     nz_, nx_ = m["nz"], m["nx"]
-    G = grass_tile()
-    SAND = soil_tile((3.1, 2.45, 2.15))        # arena rosada de la foto
-    SOIL = soil_tile((1.7, 1.55, 1.35))
-    ROCK = rock_tile()
     img = np.empty((nz_, nx_, 4), np.float32)
     img[..., 3] = 1
+    nimg = np.empty((nz_, nx_, 4), np.float32)
+    nimg[..., 3] = 1
     xs = (W.x0 + (np.arange(nx_) + 0.5) / PPM).astype(np.float32)
-    plaza_s = PR.box_blur(m["plaza"], 1)
-    dirt_s = PR.box_blur(m["dirt"], int(0.12 * PPM))
-    field_s = PR.box_blur(m["field"], 1)
+    pad = 6
     for r0 in range(0, nz_, 256):
         r1 = min(nz_, r0 + 256)
-        zs = (W.z0 + (np.arange(r0, r1) + 0.5) / PPM).astype(np.float32)
+        a0, a1 = max(0, r0 - pad), min(nz_, r1 + pad)
+        zs = (W.z0 + (np.arange(a0, a1) + 0.5) / PPM).astype(np.float32)
         X, Z = xs[None, :], zs[:, None]
-        col = tsample(G, X, Z, TILE_M)
-        v1 = fbm(X / 6, Z / 6, 0, 3)
-        v2 = NZ[3](X / 1.6, Z / 1.6)
-        mod = np.stack([1 + 0.30 * (v1 - 0.5) + 0.10 * (v2 - 0.5), 1 + 0.25 * (v1 - 0.5), 1 + 0.25 * (v1 - 0.5) - 0.22 * (v2 - 0.5)], -1)
-        col = col * mod
-        nz2 = NZ[5](X / 0.4, Z / 0.4)
-        sand = tsample(SAND, X, Z, TILE_M)
-        d = dirt_s[r0:r1]
-        col = col + (sand - col) * np.clip((d - 0.25) * 2.2 + (nz2 - 0.5) * 0.3, 0, 1)[..., None]
-        # fondo del estanque
-        wbd = np.clip(m["water"][r0:r1], 0, 1)
-        wet = np.array([0.30, 0.42, 0.40], np.float32)
-        col = col + (sand * wet - col) * sstep2(0.3, 0.8, W.water_b[r0:r1])[..., None]
-        # roca de la pared
+        rgb = m["rgb"][a0:a1]
+        valid = m["valid"][a0:a1]
+        col = grass_albedo(X, Z)
+        # tierra/arena: mascara de la foto (fuera de objetos) con borde irregular
+        obj = np.clip(m["objm"][a0:a1] * 1.5, 0, 1)
+        dm = PR.box_blur(m["dirt"][a0:a1], 2) * (1 - obj) * valid
+        edge_n = (NZ[3](X / 0.12, Z / 0.12) - 0.5) * 0.35 + (NZ[2](X / 0.04, Z / 0.04) - 0.5) * 0.2
+        dmask = sstep2(0.42, 0.58, dm + edge_n * (dm > 0.02))
+        dmask = dmask * (1 - sstep2(0.3, 0.7, PR.box_blur(m["water"][a0:a1], 2)))
+        col = col + (dirt_albedo(X, Z) - col) * dmask[..., None]
+        # plaza (solo base bajo plaza.glb): lineas nitidas y hormigon
+        plaza = np.clip((PR.box_blur(m["plaza"][a0:a1], 2) - 0.35) * 5, 0, 1) * valid
+        line_f = PR.box_blur(m["line"][a0:a1], 2)
+        line = sstep((line_f - 0.30) / 0.22) * plaza
+        conc = np.array([0.50, 0.52, 0.56], np.float32) * (0.85 + 0.3 * fbm(X / 1.5, Z / 1.5, 1, 3)[..., None]) * (1 + 0.14 * (NZ[5](X / 0.09, Z / 0.09)[..., None] - 0.5))
+        beige = np.array([0.80, 0.72, 0.52], np.float32) * (0.9 + 0.2 * NZ[2](X / 0.2, Z / 0.2)[..., None])
+        pc = (conc + (beige - conc) * line[..., None]) * GAIN
+        col = col + (pc - col) * (plaza * (1 - 0.9 * dmask))[..., None]
+        # pared de roca
         ramp = cliff_ramp(X, Z)
-        rock = tsample(ROCK, X, Z, 3.0)
-        col = col + (rock - col) * sstep((ramp - 0.01) / 0.05)[..., None]
-        # plaza y huerto: pixeles de la foto rectificados (1:1)
-        rgb = m["rgb"][r0:r1]
-        pm = np.clip((plaza_s[r0:r1] - 0.35) * 5, 0, 1) * m["valid"][r0:r1]
-        fm = np.clip(field_s[r0:r1] * 1.0, 0, 1) * m["valid"][r0:r1]
-        for mk in (pm, fm):
-            col = col + (np.clip(rgb * 1.08, 0, 1) - col) * mk[..., None]
-        img[r0:r1, :, :3] = np.clip(col, 0, 1)
-    return img
-# ---------------------------------------------------------------------------------------------------------------
-# Terreno, agua, pared, rocas
-# ---------------------------------------------------------------------------------------------------------------
+        col = col + (tsample(rock_tile(), X, Z, 3.0) - col) * sstep((ramp - 0.01) / 0.05)[..., None]
+        # talud empinado de la orilla del estanque (la foto muestra ahi un borde de roca oscura con vetas): color de roca por pendiente
+        e_ = 0.06
+        gxh = (height(X + e_, Z) - height(X - e_, Z)) / (2 * e_)
+        gzh = (height(X, Z + e_) - height(X, Z - e_)) / (2 * e_)
+        slope = np.hypot(gxh, gzh)
+        rim = sstep2(0.7, 1.6, slope) * (1 - sstep((ramp - 0.01) / 0.05)) * (1 + 0 * Z)
+        rn = fbm(X / 0.25, Z / 0.25, 2, 4)
+        rock_c = np.array([0.20, 0.13, 0.09], np.float32)[None, None, :] + np.array([0.42, 0.32, 0.25], np.float32)[None, None, :] * sstep2(0.35, 0.75, rn)[..., None]
+        col = col + (rock_c * (0.8 + 0.4 * NZ[5](X / 0.05, Z / 0.05))[..., None] - col) * np.clip(rim * 1.3, 0, 1)[..., None]
+        sl = slice(r0 - a0, r0 - a0 + (r1 - r0))
+        img[r0:r1, :, :3] = np.clip(col[sl], 0, 1)
+        # normal: grano de hierba/arena + relieve de las lineas de la plaza
+        gh = 0.6 * (NZ[5](X / 0.017, Z / 0.017) - 0.5) + 0.5 * (NZ[4](X / 0.011, Z / 0.013) - 0.5) + 0.3 * (NZ[1](X / 0.034 + 7.3, Z / 0.031 - 3.1) - 0.5)
+        hgt = line * 0.9 + gh * (1 - plaza) * 1.2 + 0.15 * NZ[4](X / 0.05, Z / 0.05) * plaza
+        gx = (np.roll(hgt, -1, 1) - np.roll(hgt, 1, 1)) * (PPM / 2) * 0.012
+        gz = (np.roll(hgt, -1, 0) - np.roll(hgt, 1, 0)) * (PPM / 2) * 0.012
+        n = np.stack([-gx, -gz, np.ones_like(gx)], -1)
+        n = n / np.linalg.norm(n, axis=-1, keepdims=True)
+        nimg[r0:r1, :, :3] = (n[sl] * 0.5 + 0.5)
+    return img, nimg
+
+
 scene = bpy.context.scene
 for o in list(bpy.data.objects):
     bpy.data.objects.remove(o)
@@ -667,7 +754,8 @@ def terrain_axes(a0, a1, fine, coarse=1.5, ext=34.0):
 
 def build_materials():
     M = {}
-    M["suelo"] = make_mat("claro_suelo", base=new_img("claro_suelo_bake", bake_ground()), rough=0.95)
+    alb, nrm = bake_ground()
+    M["suelo"] = make_mat("claro_suelo", base=new_img("claro_suelo_bake", alb), nrm=new_img("claro_suelo_n", nrm, False), rough=0.9)
     g = grass_tile()
     g4 = np.concatenate([g, np.ones(g.shape[:2] + (1,), np.float32)], -1)
     M["hierba"] = make_mat("claro_hierba", base=new_img("claro_hierba_tile", g4), rough=0.95)
@@ -709,6 +797,8 @@ def build_terrain(M):
 
 
 def build_water(M):
+    if not LEGACY:
+        return
     w = W.m["water"] > 0.5
     if not w.any():
         return
@@ -748,12 +838,15 @@ def build_wall(M):
     def uv(p, mm):
         return np.stack([p[:, 0] / 3.0 + p[:, 2] * 0.17, p[:, 1] / 3.0], 1)
 
-    add_obj("pared_roca", make_mesh("pared_roca", P, grid_faces(len(xs), len(ts), flip=True), [M["roca"]], None, uv), COL_T)
+    if LEGACY:
+        add_obj("pared_roca", make_mesh("pared_roca", P, grid_faces(len(xs), len(ts), flip=True), [M["roca"]], None, uv), COL_T)
     xs2, ts2, P2 = wall_geometry(1.0, 0.1)
     add_obj("COL_pared", make_mesh("COL_pared", P2, grid_faces(len(xs2), len(ts2), flip=True), smooth=False), COL_T)
 
 
 def build_rocks(M, rng):
+    if not LEGACY:
+        return
     tpl = []
     for ch in "abcdefg":
         o = import_glb(os.path.join(TEX, "models", f"d07cliff01{ch}.glb"))[0]
@@ -1219,26 +1312,36 @@ def build_forest(T, bush, rng):
 # .dmap (solo referencias: los GLB con texturas viven fuera del repo)
 # ---------------------------------------------------------------------------------------------------------------
 def write_dmap():
+    """El .dmap es FICHERO FUENTE (a mano + build_map.py/dmap_merge.py): aqui solo se crea el esqueleto si no existe (o init_dmap=1) y,
+    si existe, se actualizan las lineas de camara de la cabecera con photo_ref.CAM. Nunca se reescribe entero (borraria las entidades
+    de los objetos nuevos)."""
+    import re
+    camline = "camera " + PR.CAM_N_ARG.replace(",", " ")
+    comment = "# Camaras de la foto (render_map --size 751x625): NORTE  --cam %s   SUR  --cam %s" % (PR.CAM_N_ARG, PR.CAM_S_ARG)
+    if os.path.exists(DMAP) and ARGS.get("init_dmap", "0") != "1":
+        t = open(DMAP).read()
+        t = re.sub(r"^# Camaras de la foto[^\n]*$", comment, t, flags=re.M)
+        t = re.sub(r"^camera [^\n]*$", camline, t, count=1, flags=re.M)
+        open(DMAP, "w").write(t)
+        print(f"[make_map] dmap existente conservado (solo camara actualizada): {DMAP}")
+        return
     rel = os.path.relpath(OUT, os.path.dirname(DMAP))
     L = ["dmap 1", "name claro_completo",
-         "# Generado por tools/blender/make_map.py (ver docs/BLENDER.md). Los GLB contienen texturas del juego y de la foto de referencia:",
-         f"# viven FUERA del repo en {rel} (relativa a este .dmap); regenerar: make_map.py out=<carpeta> y ajustar la ruta.",
-         "# Camaras de la foto (render_map --size 751x625): NORTE  --cam 0,35,18,35,0,0,%.1f   SUR  --cam 0,35,18,35,0,0,0" % ZN,
-         "camera 0 35 18 35 0 0 %.1f" % ZN,
+         "# Esqueleto de tools/blender/make_map.py (init_dmap=1). Fichero fuente: las entidades de los objetos las fusiona build_map.py.",
+         f"# GLB FUERA del repo en {rel} (relativa a este .dmap).",
+         comment, camline,
          "sky 0.45 0.62 0.85",
          "fog 0.62 0.74 0.84 60 220 0.0015",
          "sun 0.45 0.85 0.35 1.0",
-         "ambient 0.62 0.70 0.78 0.34 0.32 0.26", ""]
-    for nme, f in (("terreno", "claro_terreno"), ("casas", "claro_casas"), ("bosque", "claro_bosque")):
+         "ambient 0.62 0.70 0.78 0.34 0.32 0.26", "# look foto: exposicion saturacion contraste bloom", "look 0.27 0.8 1.0 0.25", ""]
+    names = (("terreno", "claro_terreno"), ("casas", "claro_casas"), ("bosque", "claro_bosque")) if LEGACY else (("terreno", "claro_terreno"),)
+    for nme, f in names:
         L += [f"entity {nme} model {rel}/{f}.glb", "  pos 0 0 0", "  prop collide col", ""]
     L += ["entity inicio spawn", "  pos 0 0.05 -8", ""]
-    L += ["entity luz_casas light point", "  pos -2 2.6 -16", "  color 1 0.8 0.55", "  intensity 8", "  radius 9", "",
-          "entity luz_estanque light point", "  pos 7 0.8 -22", "  color 0.35 0.75 0.7", "  intensity 7", "  radius 9", "",
-          "entity luz_plaza light point", "  pos 0 2.5 0", "  color 0.8 0.85 1.0", "  intensity 10", "  radius 12", ""]
     os.makedirs(os.path.dirname(DMAP), exist_ok=True)
     with open(DMAP, "w") as f:
         f.write("\n".join(L))
-    print(f"[make_map] dmap -> {DMAP}")
+    print(f"[make_map] dmap (esqueleto) -> {DMAP}")
 
 
 if __name__ == "__main__":
@@ -1253,11 +1356,13 @@ if __name__ == "__main__":
         build_wall(M)
         build_rocks(M, rng)
         export(COL_T, "claro_terreno.glb")
-    if ONLY in ("", "props"):
+    if ONLY in ("", "props") and LEGACY:
         build_props(None)
         export(COL_P, "claro_casas.glb")
-    if ONLY in ("", "forest"):
+    if ONLY in ("", "forest") and LEGACY:
         LEAF = leaf_variants()
         T, bush = tree_templates(LEAF)
         build_forest(T, bush, np.random.default_rng(SEED + 1))
         export(COL_F, "claro_bosque.glb", mask=("hoja_",))
+    elif ONLY in ("props", "forest") and not LEGACY:
+        print("[make_map] props/forest: obsoletos (casas = obj_*.py, arboles = obj_arboles.py); usa legacy=1 para el modelo antiguo")

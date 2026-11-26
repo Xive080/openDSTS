@@ -78,13 +78,14 @@ fn make_session(r: &mut Renderer, cfg: &Cfg) -> Result<Session, String> {
     let base = std::path::Path::new(&cfg.map).parent().unwrap_or(std::path::Path::new("."));
     let t0 = Instant::now();
     let mut map = map::load_map(r, &mut assets, &world, base);
-    let opts = FrameOpts::from_cli(&cfg.args);
+    let cli = map.args_with_look(&cfg.args);
+    let opts = FrameOpts::from_cli(&cli);
     let mut day_env = None;
     if opts.night {
         day_env = Some(map.env);
         map.env.night();
     }
-    map.env.lighting.apply_cli(&cfg.args);
+    map.env.lighting.apply_cli(&cli);
     let lights = opts.collect(&map.lights, 40.0, |x, z| map.ground(x, z));
     println!("{} luces dinámicas, bloom {}", lights.len(), if opts.post.bloom { "on" } else { "off" });
     for w in &map.warnings {
@@ -168,16 +169,27 @@ impl Session {
     /// Mide `n` fotogramas fuera de pantalla (incluye la lectura a CPU).
     fn screenshot_timing(&self, r: &Renderer, (w, h): (u32, u32), n: u32) {
         r.gpu_timing.set(true);
+        r.anim_time.set(self.t);
         let t = Instant::now();
         let mut gpu = 0.0;
+        let mut ps = [0.0f32; 4];
+        let mut v = Vec::new();
         for _ in 0..n {
             r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &self.extras());
-            gpu += r.last_gpu_ms.get().unwrap_or(0.0);
+            let g = r.last_gpu_ms.get().unwrap_or(0.0);
+            gpu += g;
+            v.push(g);
+            for (a, b) in ps.iter_mut().zip(r.last_pass_ms.get()) {
+                *a += b;
+            }
         }
         println!("bench: {n} fotogramas {w}x{h}: {:.1} ms/fotograma (CPU+lectura), GPU {:.2} ms/fotograma", t.elapsed().as_secs_f32() * 1000.0 / n as f32, gpu / n as f32);
+        v.sort_by(|a, b| a.total_cmp(b));
+        println!("bench GPU mediana {:.2} ms; pasadas medias (ms): sombras {:.2}, escena {:.2}, AO {:.2}, post {:.2}", v[v.len() / 2], ps[0] / n as f32, ps[1] / n as f32, ps[2] / n as f32, ps[3] / n as f32);
         r.gpu_timing.set(false);
     }
     fn screenshot(&self, r: &Renderer, path: &str, (w, h): (u32, u32)) {
+        r.anim_time.set(self.t);
         let img = r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &self.extras());
         std::fs::write(path, encode_png(w, h, &img)).unwrap();
         println!("captura escrita: {path} ({w}x{h})");
@@ -305,6 +317,7 @@ impl State {
         };
         self.s.step(dt, inp);
         let (w, h) = (self.cfg_surf.width, self.cfg_surf.height);
+        self.r.anim_time.set(self.s.t);
         let ok = self.r.render_to_surface(&self.surface, &self.presenter, &self.s.instances(), &self.s.env, &self.s.game.camera(), w, h, &self.s.extras());
         if !ok {
             let size = self.window.inner_size();

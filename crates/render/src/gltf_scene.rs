@@ -256,7 +256,7 @@ impl Renderer {
                 // reflejo de entorno: cielo degradado (los metales no quedan negros)
                 ex.tex[3] = self.sky_cube.clone();
                 ex.has[2] = 1.0;
-                ex.mr = [mat.roughness, mat.metallic, mat.normal_scale, 0.0];
+                ex.mr = [mat.roughness, mat.metallic, mat.normal_scale, { let nm = mat.name.to_lowercase(); if nm.contains("agua") { 1.0 } else if nm.contains("copa") || nm.contains("hoja") || nm.contains("follaje") { 2.0 } else { 0.0 } }];
                 // `_RM` glTF: siempre activo (textura blanca = solo factores)
                 ex.tex[1] = get(self, mat.metallic_roughness_tex, false).unwrap_or_else(|| self.white.clone());
                 ex.has[1] = 1.0;

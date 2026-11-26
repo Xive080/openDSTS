@@ -63,6 +63,8 @@ impl MapTrigger {
 /// Mapa cargado y subido a la GPU.
 pub struct MapScene {
     pub name: String,
+    /// Banderas equivalentes de la directiva `look` del .dmap (se añaden a la línea de órdenes solo si no las trae).
+    pub look_args: Vec<String>,
     pub env: Env,
     pub camera: CamDesc,
     pub models: Vec<Model>,
@@ -81,6 +83,17 @@ pub struct MapScene {
 }
 
 impl MapScene {
+    /// Línea de órdenes + banderas de `look` del mapa para las claves que la línea de órdenes no trae.
+    pub fn args_with_look(&self, cli: &[String]) -> Vec<String> {
+        let mut a = cli.to_vec();
+        for kv in self.look_args.chunks(2) {
+            if !cli.iter().any(|x| x == &kv[0]) {
+                a.extend(kv.iter().cloned());
+            }
+        }
+        a
+    }
+
     /// Instancias para `Renderer::render_scene`.
     pub fn render_instances(&self) -> Vec<Instance<'_>> {
         self.instances.iter().map(|(i, m)| Instance { model: &self.models[*i], xf: Some(*m) }).collect()
@@ -445,7 +458,11 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
         }
     }
     r.skip_untextured = skip_prev;
-    MapScene { name: w.name.clone(), env, camera, models, instances, terrain, spawns, triggers, lights, col_positions: col.pos, col_indices: col.idx, warnings }
+    let mut look_args: Vec<String> = w.env.look.map_or(Vec::new(), |l| vec!["--exposure".into(), l[0].to_string(), "--saturation".into(), l[1].to_string(), "--contrast".into(), l[2].to_string(), "--bloom".into(), l[3].to_string()]);
+    if w.env.look.is_some() && w.env.look_quality != 0 {
+        look_args.extend(["--quality".into(), w.env.look_quality.to_string()]);
+    }
+    MapScene { name: w.name.clone(), look_args, env, camera, models, instances, terrain, spawns, triggers, lights, col_positions: col.pos, col_indices: col.idx, warnings }
 }
 
 #[cfg(test)]

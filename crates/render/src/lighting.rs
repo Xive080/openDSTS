@@ -23,6 +23,75 @@ pub const SHADOW_RES: u32 = 2048;
 /// Divisiones de cascada del juego (m); la última es el alcance máximo. MEDIUM.
 pub const GAME_SPLITS: [f32; 4] = [22.2, 84.2, 226.2, 626.2];
 
+/// Bits de calidad (`look` del .dmap / `--quality`): SSAO, IBL del cielo, sombras suaves, tonemap filmic + gradación de la foto.
+pub const Q_AO: u32 = 1;
+pub const Q_IBL: u32 = 2;
+pub const Q_SOFT: u32 = 4;
+pub const Q_GRADE: u32 = 8;
+/// Cascadas lejanas con follaje aclarado (1/2 y 1/4 de triángulos): rendimiento.
+pub const Q_SHADOW_LOD: u32 = 16;
+/// PBR avanzado: AA del especular, multi-dispersión, horizon occlusion.
+pub const Q_PBR: u32 = 32;
+/// PCSS: penumbra variable con la distancia al oclusor.
+pub const Q_PCSS: u32 = 64;
+/// GTAO (horizontes por rebanadas) en lugar del AO tipo Alchemy.
+pub const Q_GTAO: u32 = 128;
+/// Follaje (wrap + translucidez) y variación de tono de la hierba por ruido de mundo.
+pub const Q_FOLIAGE: u32 = 256;
+/// Agua (materiales glTF cuyo nombre contiene "agua"): ondas, rugosidad mínima, especular acotado.
+pub const Q_WATER: u32 = 512;
+/// Niebla con dispersión hacia el sol.
+pub const Q_FOG: u32 = 1024;
+/// Viñeteado leve + dithering en la composición.
+pub const Q_POST: u32 = 2048;
+/// Sombras de contacto en pantalla (marcha corta hacia el sol sobre la profundidad).
+pub const Q_CONTACT: u32 = 4096;
+/// AgX en lugar del filmic calibrado (opcional; no incluido en el 8191 por defecto).
+pub const Q_AGX: u32 = 8192;
+/// Radio (texels de la cascada) de la penumbra de las sombras suaves.
+pub const SOFT_SHADOW_TEXELS: f32 = 2.6;
+/// Ganancia del cielo como fuente de luz (ambiente difuso y reflejo): el cielo aporta ~1/4 de lo que el sol.
+pub const SKY_GAIN: f32 = 0.55;
+
+fn inv_filmic3(c: [f32; 3]) -> [f32; 3] {
+    [inv_filmic(c[0]), inv_filmic(c[1]), inv_filmic(c[2])]
+}
+
+/// Radiancia HDR del cielo (misma función que `sky_ibl` del shader, sin la ganancia): degradado horizonte-cénit y rebote del suelo.
+pub fn sky_radiance(d: Vec3, horizon: [f32; 3], zenith: [f32; 3], ground: [f32; 3]) -> [f32; 3] {
+    let mix = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    let col = if d.y >= 0.0 { mix(horizon, zenith, d.y.clamp(0.0, 1.0).powf(0.55)) } else { mix(horizon, ground, (-d.y * 3.0).clamp(0.0, 1.0)) };
+    let c = inv_filmic3(col);
+    let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    // ambiente neutro-calido: 45 % de desaturacion hacia la luminancia y tinte oliva (quita el azul uniforme de las sombras)
+    [(l + (c[0] - l) * 0.55) * 1.05, (l + (c[1] - l) * 0.55) * 1.0, (l + (c[2] - l) * 0.55) * 0.95]
+}
+
+/// Armónicos esféricos L2 del cielo, ya convolucionados con el coseno y divididos por pi (el shader obtiene la radiancia
+/// media que ve una superficie con normal n) y multiplicados por `gain`. Orden: L00, L1-1(y), L10(z), L11(x), L2-2(xy),
+/// L2-1(yz), L20, L21(xz), L22.
+pub fn sky_sh(horizon: [f32; 3], zenith: [f32; 3], ground: [f32; 3], gain: f32) -> [[f32; 4]; 9] {
+    let mut l = [[0.0f64; 3]; 9];
+    let (nu, nv) = (48usize, 24usize);
+    for j in 0..nv {
+        let th = std::f64::consts::PI * (j as f64 + 0.5) / nv as f64;
+        let dw = (std::f64::consts::PI / nv as f64) * (std::f64::consts::TAU / nu as f64) * th.sin();
+        for i in 0..nu {
+            let ph = std::f64::consts::TAU * (i as f64 + 0.5) / nu as f64;
+            let (x, y, z) = (th.sin() * ph.cos(), th.cos(), th.sin() * ph.sin());
+            let c = sky_radiance(Vec3::new(x as f32, y as f32, z as f32), horizon, zenith, ground);
+            let basis = [0.282095, 0.488603 * y, 0.488603 * z, 0.488603 * x, 1.092548 * x * y, 1.092548 * y * z, 0.315392 * (3.0 * z * z - 1.0), 1.092548 * x * z, 0.546274 * (x * x - y * y)];
+            for k in 0..9 {
+                for ch in 0..3 {
+                    l[k][ch] += c[ch] as f64 * basis[k] * dw;
+                }
+            }
+        }
+    }
+    let gain = gain / std::f32::consts::PI;
+    std::array::from_fn(|k| [l[k][0] as f32 * gain, l[k][1] as f32 * gain, l[k][2] as f32 * gain, 0.0])
+}
+
 /// Etapas activables (para comparar). Todas activas = aspecto "juego"; todas inactivas = luz plana antigua.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stages {
@@ -326,6 +395,20 @@ mod tests {
         assert_eq!(l.stages.bits(), 0);
         l.apply_cli(&["--only-pbr".into()]);
         assert_eq!(l.stages.bits(), 1);
+    }
+
+    #[test]
+    fn sh_cielo_constante_da_radiancia_constante() {
+        // cielo uniforme: la irradiancia / pi evaluada con la fórmula del shader es la propia radiancia
+        let c = [0.5, 0.5, 0.5];
+        let sh = sky_sh(c, c, c, 1.0);
+        let e = |n: Vec3| 0.886227 * sh[0][0] - 0.247708 * sh[6][0] + 0.743125 * sh[6][0] * n.z * n.z + 0.429043 * sh[8][0] * (n.x * n.x - n.y * n.y)
+            + 2.0 * 0.429043 * (sh[4][0] * n.x * n.y + sh[7][0] * n.x * n.z + sh[5][0] * n.y * n.z)
+            + 2.0 * 0.511664 * (sh[3][0] * n.x + sh[1][0] * n.y + sh[2][0] * n.z);
+        let want = inv_filmic(0.5) * 1.05; // canal R del tinte calido
+        for n in [Vec3::Y, Vec3::X, -Vec3::Y, Vec3::new(1.0, 1.0, 0.0).normalize()] {
+            assert!((e(n) - want).abs() < 0.03 * want, "{n:?} {} {want}", e(n));
+        }
     }
 
     #[test]

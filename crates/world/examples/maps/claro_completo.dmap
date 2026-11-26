@@ -2,24 +2,122 @@ dmap 1
 name claro_completo
 # Generado por tools/blender/make_map.py (ver docs/BLENDER.md). Los GLB contienen texturas del juego y de la foto de referencia:
 # viven FUERA del repo en ../../../../../DSTS-textures/maps (relativa a este .dmap); regenerar: make_map.py out=<carpeta> y ajustar la ruta.
-# Camaras de la foto (render_map --size 751x625): NORTE  --cam 0,35,18,35,0,0,-18.8   SUR  --cam 0,35,18,35,0,0,0
-camera 0 35 18 35 0 0 -18.8
+# Camaras de la foto (render_map --size 751x625): NORTE  --cam 0,37.0,33.0,19.5,0,0,-17.7   SUR  --cam 0,37.0,33.0,19.5,0,0,0
+camera 0 37.0 33.0 19.5 0 0 -17.7
 sky 0.45 0.62 0.85
 fog 0.62 0.74 0.84 60 220 0.0015
 sun 0.45 0.85 0.35 1.0
 ambient 0.62 0.70 0.78 0.34 0.32 0.26
+# look foto: exposicion saturacion contraste bloom
+look 0.27 0.8 1.0 0.25 8191
 
 entity terreno model ../../../../../DSTS-textures/maps/claro_terreno.glb
-  pos 0 0 0
-  prop collide col
-
-entity casas model ../../../../../DSTS-textures/maps/claro_casas.glb
   pos 0 0 0
   prop collide col
 
 entity bosque model ../../../../../DSTS-textures/maps/claro_bosque.glb
   pos 0 0 0
   prop collide col
+
+entity vegetacion model ../../../../../DSTS-textures/maps/claro_vegetacion.glb
+  pos 0 0 0
+  prop collide none
+
+# acantilado (pared de roca estratificada + salida con puerta metalica + desague con goteo + borde de tierra; tools/blender/obj_acantilado.py) y
+# estanque (agua azul petroleo + labio de roca de la orilla; tools/blender/obj_estanque.py). Sustituyen a pared_roca, roca_*, agua de claro_terreno.glb:
+# para no verlos duplicados, vaciar esos nodos: tools/blender/obj_strip_nodes.py claro_terreno.glb claro_terreno.glb agua pared_roca roca_
+entity acantilado model ../../../../../DSTS-textures/maps/obj/acantilado.glb
+  pos 3.441 0.000 -27.687
+  scale 0.7647 0.8700 0.7800
+  prop collide col
+
+entity estanque model ../../../../../DSTS-textures/maps/obj/estanque.glb
+  pos 0 0 0
+  prop collide none
+
+# casa beige + cobertizo (replica de la foto; tools/blender/obj_casa_beige.py / obj_cobertizo.py). Sustituyen a casa2/cobertizo/antena/tuberia de claro_casas.glb
+entity casa_beige model ../../../../../DSTS-textures/maps/obj/casa_beige.glb
+  pos -0.379 0.000 -17.879
+  rot 0.00000 0.16424 0.00000 0.98642
+  prop collide col
+
+entity cobertizo model ../../../../../DSTS-textures/maps/obj/cobertizo.glb
+  pos -0.015 0.000 -16.565
+  rot 0.00000 0.16424 0.00000 0.98642
+  prop collide col
+
+# caseta negra I M BA (replica de la foto; tools/blender/obj_caseta_negra.py). Sustituye a casa1 (caja negra) de claro_casas.glb: la caja vieja sigue en ese GLB hasta regenerarlo sin ella
+entity caseta_negra model ../../../../../DSTS-textures/maps/obj/caseta_negra.glb
+  pos -3.111 0.000 -17.027
+  rot 0.00000 0.11450 0.00000 0.99342
+  prop collide col
+
+# plaza de circuitos nitida (tools/blender/obj_plaza.py): se apoya +3 cm sobre el terreno y tapa la plaza horneada borrosa
+entity plaza model ../../../../../DSTS-textures/maps/obj/plaza.glb
+  pos 0 0 0
+  prop collide none
+
+# objetos pequenos (replica de la foto; tools/blender/obj_bano.py, obj_losa.py, obj_vallas.py (vallas+saco), obj_jardineras.py, obj_huerto.py). Sustituyen a bano/losa/vallas/saco/jardineras de claro_casas.glb (los viejos siguen en ese GLB hasta regenerarlo sin ellos)
+entity bano model ../../../../../DSTS-textures/maps/obj/bano.glb
+  pos -5.228 0.000 -15.964
+  rot 0.00000 0.08685 0.00000 0.99622
+  prop collide col
+
+entity losa model ../../../../../DSTS-textures/maps/obj/losa.glb
+  pos -2.683 0.000 -15.363
+  rot 0.00000 -0.00000 0.00000 1.00000
+  prop collide none
+
+entity vallas model ../../../../../DSTS-textures/maps/obj/vallas.glb
+  pos -2.507 0.000 -15.291
+  rot 0.00000 0.00000 0.00000 1.00000
+  prop collide none
+
+entity saco model ../../../../../DSTS-textures/maps/obj/saco.glb
+  pos -2.022 0.000 -15.799
+  rot 0.00000 0.00000 0.00000 1.00000
+  prop collide none
+
+entity jardinera_1 model ../../../../../DSTS-textures/maps/obj/jardinera.glb
+  pos 1.289 0.000 -22.087
+  rot 0.00000 0.25882 0.00000 0.96593
+  prop collide col
+
+entity jardinera_2 model ../../../../../DSTS-textures/maps/obj/jardinera.glb
+  pos 2.035 0.000 -21.358
+  rot 0.00000 -0.22495 0.00000 0.97437
+  prop collide col
+
+entity jardinera_3 model ../../../../../DSTS-textures/maps/obj/jardinera.glb
+  pos 2.939 0.000 -20.756
+  rot 0.00000 -0.32557 0.00000 0.94552
+  prop collide col
+
+entity huerto model ../../../../../DSTS-textures/maps/obj/huerto.glb
+  pos -2.630 0.000 -22.271
+  rot 0.00000 0.06976 0.00000 0.99756
+  prop collide none
+
+# tapa de alcantarilla y discos (macetas/tapas) de la plaza (tools/blender/obj_plaza.py stage=cover|discs)
+entity alcantarilla model ../../../../../DSTS-textures/maps/obj/alcantarilla.glb
+  pos 0.112 0.040 -1.009
+  prop collide none
+
+entity disco_1 model ../../../../../DSTS-textures/maps/obj/disco.glb
+  pos -3.467 -0.000 -8.184
+  prop collide none
+
+entity disco_2 model ../../../../../DSTS-textures/maps/obj/disco.glb
+  pos -4.703 -0.010 -5.437
+  prop collide none
+
+entity disco_3 model ../../../../../DSTS-textures/maps/obj/disco.glb
+  pos 6.428 -0.012 -4.510
+  prop collide none
+
+entity disco_4 model ../../../../../DSTS-textures/maps/obj/disco.glb
+  pos 2.876 -0.011 6.038
+  prop collide none
 
 entity inicio spawn
   pos 0 0.05 -8
@@ -31,9 +129,9 @@ entity luz_casas light point
   radius 9
 
 entity luz_estanque light point
-  pos 7 0.8 -22
+  pos 7 2.2 -22
   color 0.35 0.75 0.7
-  intensity 7
+  intensity 2.5
   radius 9
 
 entity luz_plaza light point
