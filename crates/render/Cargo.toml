@@ -1,0 +1,13 @@
+[package]
+name = "render"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+mvgl = { path = "../mvgl" }
+geom = { path = "../geom" }
+anim = { path = "../anim" }
+wgpu = "24"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.29"

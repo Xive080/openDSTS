@@ -53,13 +53,20 @@ pub struct Geom<'a> {
     pub data: &'a [u8],
     pub meshes: Vec<Mesh>,
     pub joints: Vec<Joint>,
+    /// Materiales en orden de aparición (índice = `Mesh::material`).
+    pub materials: Vec<Material>,
 }
 
 impl<'a> Geom<'a> {
     pub fn parse(d: &'a [u8]) -> Option<Self> {
         let meshes = parse_meshes(d)?;
         let joints = parse_skeleton(d).unwrap_or_default();
-        Some(Self { data: d, meshes, joints })
+        let materials = parse_materials(d).unwrap_or_default();
+        Some(Self { data: d, meshes, joints, materials })
+    }
+    /// Textura del material `mat` en el slot `slot` (p. ej. `SLOT_COLOR`).
+    pub fn texture(&self, mat: u32, slot: u16) -> Option<&str> {
+        self.materials.get(mat as usize)?.textures.iter().find(|t| t.slot == slot).map(|t| t.name.as_str())
     }
     pub fn vertices(&self, m: &Mesh) -> &[u8] {
         &self.data[m.vertex_off..m.vertex_off + (m.vcount * m.stride) as usize]
@@ -146,4 +153,125 @@ fn parse_skeleton(d: &[u8]) -> Option<Vec<Joint>> {
             })
         })
         .collect()
+}
+
+/// Slots de textura de un material (Fase 51B/54).
+pub const SLOT_COLOR: u16 = 0x18;
+pub const SLOT_NORMAL: u16 = 0x1b;
+pub const SLOT_PBR_MASK: u16 = 0x9d;
+pub const SLOT_EMISSIVE: u16 = 0x12f;
+
+/// Textura referenciada por un material.
+#[derive(Debug, Clone)]
+pub struct TexRef {
+    pub slot: u16,
+    /// Nombre tal cual en la tabla de cadenas (la entrada MDB1 es `images/<minúsculas>.img`).
+    pub name: String,
+    pub state: u32,
+}
+
+/// Parámetro numérico de material: id, tipo/cuenta (key>>16) y 4 floats.
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub id: u16,
+    pub kind: u16,
+    pub values: [f32; 4],
+    /// Las mismas 4 palabras sin interpretar (estados de render usan enteros).
+    pub raw: [u32; 4],
+}
+
+#[derive(Debug, Clone)]
+pub struct Material {
+    pub name: String,
+    pub offset: usize,
+    pub size: usize,
+    pub textures: Vec<TexRef>,
+    pub params: Vec<Param>,
+}
+
+/// CRC32 sin XOR final (el hash que precede a cada bloque de material).
+pub fn name_hash(s: &[u8]) -> u32 {
+    let mut c = 0xffff_ffffu32;
+    for &b in s {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+        }
+    }
+    c
+}
+
+fn find_all(h: &[u8], pat: &[u8]) -> Vec<usize> {
+    h.windows(pat.len()).enumerate().filter(|(_, w)| *w == pat).map(|(i, _)| i).collect()
+}
+
+/// Lee los bloques de material: cada uno empieza con `name_hash(nombre)`; las entradas de 32 B
+/// acaban con el marcador `ffffffff ffffffff 00ffffff`.
+fn parse_materials(d: &[u8]) -> Option<Vec<Material>> {
+    let so = u64le(d, 0x78)? as usize;
+    let se = d.windows(4).skip(so).position(|w| w == b"60SE").map_or(d.len(), |p| p + so);
+    let blob = d.get(so..se)?;
+    // tabla de cadenas: offset relativo al inicio de la tabla -> nombre
+    let mut names: Vec<(usize, &[u8])> = Vec::new();
+    let mut i = 0;
+    while i < blob.len() {
+        if blob[i] == 0 {
+            i += 1;
+            continue;
+        }
+        let e = blob[i..].iter().position(|&c| c == 0).map_or(blob.len(), |p| p + i);
+        names.push((i, &blob[i..e]));
+        i = e;
+    }
+    let name_at = |off: u32| names.iter().find(|(o, _)| *o == off as usize).map(|(_, n)| *n);
+    let mend = u64le(d, 0x68)? as usize;
+    let mstart = u64le(d, 0x50)? as usize;
+    let region = d.get(mstart..mend.min(d.len()))?;
+    let mut hits: Vec<(usize, &[u8])> = Vec::new();
+    for (_, n) in &names {
+        for p in find_all(region, &name_hash(n).to_le_bytes()) {
+            hits.push((mstart + p, n));
+        }
+    }
+    hits.sort_by_key(|h| h.0);
+    const MARK: [u8; 12] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+    let mut out = Vec::new();
+    for (k, &(q, n)) in hits.iter().enumerate() {
+        let e = hits.get(k + 1).map_or(mend, |h| h.0);
+        let mut textures = Vec::new();
+        let mut params = Vec::new();
+        for p in find_all(d.get(q..e)?, &MARK) {
+            let mo = q + p;
+            if mo < q + 20 {
+                continue;
+            }
+            let w: Vec<u32> = (0..5).map(|j| u32le(d, mo - 20 + 4 * j)).collect::<Option<_>>()?;
+            let (off, z, ln, st, key) = (w[0], w[1], w[2], w[3], w[4]);
+            match name_at(off) {
+                Some(nm) if z == 0 && nm.len() == ln as usize && (key >> 16) == 0 && (0x72000..0x73000).contains(&st) => {
+                    textures.push(TexRef { slot: key as u16, name: String::from_utf8_lossy(nm).into_owned(), state: st });
+                }
+                _ => {
+                    let f = |j: usize| f32le(d, mo - 20 + 4 * j);
+                    params.push(Param { id: key as u16, kind: (key >> 16) as u16, values: [f(0)?, f(1)?, f(2)?, f(3)?], raw: [w[0], w[1], w[2], w[3]] });
+                }
+            }
+        }
+        out.push(Material { name: String::from_utf8_lossy(n).into_owned(), offset: q, size: e - q, textures, params });
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hash_es_crc32_sin_xor_final() {
+        // crc32("123456789") estándar = cbf43926; sin xor final = ~ = 340bc6d9
+        assert_eq!(name_hash(b"123456789"), 0x340b_c6d9);
+    }
+    #[test]
+    fn busca_marcador() {
+        assert_eq!(find_all(&[1, 2, 3, 2, 3], &[2, 3]), vec![1, 3]);
+    }
 }
