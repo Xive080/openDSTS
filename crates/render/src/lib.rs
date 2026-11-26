@@ -5,6 +5,9 @@
 pub mod assets;
 pub mod dds;
 pub mod png;
+pub mod proc;
+pub mod scene;
+pub mod terrain;
 pub mod skin;
 pub mod vertex;
 
@@ -38,6 +41,53 @@ struct Globals {
     light_dir: [f32; 4],
     sky: [f32; 4],
     ground: [f32; 4],
+    eye: [f32; 4],
+    /// rgb de la niebla.
+    fog: [f32; 4],
+    /// x: inicio, y: fin de la niebla (distancia a la cámara).
+    fogp: [f32; 4],
+}
+
+/// Entorno de una escena: cielo, luz direccional, hemisferio y niebla.
+#[derive(Debug, Clone, Copy)]
+pub struct Env {
+    pub clear: [f32; 3],
+    /// Dirección HACIA la luz (no hace falta normalizar) e intensidad en `w`.
+    pub light_dir: [f32; 4],
+    pub sky: [f32; 3],
+    pub ground: [f32; 3],
+    pub fog_color: [f32; 3],
+    pub fog_start: f32,
+    pub fog_end: f32,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Env { clear: [0.07, 0.08, 0.10], light_dir: [0.4, 0.8, 0.5, 0.75], sky: [0.70, 0.74, 0.82], ground: [0.30, 0.27, 0.25], fog_color: [0.0; 3], fog_start: 1e9, fog_end: 2e9 }
+    }
+}
+
+/// Una instancia de un modelo en la escena: transformación de modelo a mundo.
+pub struct Instance<'a> {
+    pub model: &'a Model,
+    /// `None`: usa las paletas propias del modelo (animación por huesos).
+    pub xf: Option<Mat4>,
+}
+
+/// Material de una malla procedural: hasta tres texturas de color (la 2ª y 3ª solo en modo terreno).
+#[derive(Debug, Clone)]
+pub struct ProcMaterial {
+    pub textures: [Option<String>; 3],
+    pub color: [f32; 4],
+    pub blend: Blend,
+    /// Modo terreno: los `weights` del vértice son (tierra, arena, brillo, roca por pendiente) y mezclan las texturas.
+    pub terrain: bool,
+}
+
+impl Default for ProcMaterial {
+    fn default() -> Self {
+        ProcMaterial { textures: [None, None, None], color: [1.0; 4], blend: Blend::Opaque, terrain: false }
+    }
 }
 
 #[repr(C)]
@@ -108,10 +158,15 @@ pub struct Renderer {
     /// Dibujar las mallas de contorno (materiales `MTR_line*`, casco invertido). Sin culling de caras
     /// frontales se tapan el modelo, así que por defecto se omiten.
     pub outlines: bool,
+    /// Omitir mallas cuyo material no tiene textura de color (cajas blancas auxiliares de los props).
+    pub skip_untextured: bool,
 }
 
 fn bgl_entry(binding: u32, vis: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding, visibility: vis, ty, count: None }
+}
+fn tex_ty() -> wgpu::BindingType {
+    wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }
 }
 fn uniform_ty() -> wgpu::BindingType {
     wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }
@@ -143,13 +198,11 @@ impl Renderer {
         let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
-                bgl_entry(0, wgpu::ShaderStages::FRAGMENT, uniform_ty()),
-                bgl_entry(
-                    1,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                ),
+                bgl_entry(0, vf, uniform_ty()),
+                bgl_entry(1, wgpu::ShaderStages::FRAGMENT, tex_ty()),
                 bgl_entry(2, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                bgl_entry(3, wgpu::ShaderStages::FRAGMENT, tex_ty()),
+                bgl_entry(4, wgpu::ShaderStages::FRAGMENT, tex_ty()),
             ],
         });
         let pal_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[bgl_entry(0, wgpu::ShaderStages::VERTEX, uniform_ty())] });
@@ -215,7 +268,7 @@ impl Renderer {
             &[255, 255, 255, 255],
         );
         let white = wt.create_view(&Default::default());
-        Ok(Self { device, queue, pipelines, globals_bgl, mat_bgl, pal_bgl, sampler, white, cache: HashMap::new(), adapter_name, outlines: false })
+        Ok(Self { device, queue, pipelines, globals_bgl, mat_bgl, pal_bgl, sampler, white, cache: HashMap::new(), adapter_name, outlines: false, skip_untextured: false })
     }
 
     /// Sube una textura DDS (con los mips completos de tamaño >= 4). `None` si el formato no está soportado.
@@ -250,6 +303,51 @@ impl Renderer {
         Some(tex.create_view(&Default::default()))
     }
 
+
+    /// Crea la `DrawMesh` (buffers + bind groups) de una malla ya decodificada.
+    #[allow(clippy::too_many_arguments)]
+    fn make_draw(&self, verts: Vec<Vertex>, idx: &[u16], color: [f32; 4], params: [f32; 4], blend: Blend, tex: &[wgpu::TextureView; 3], skinned: bool, palette: Vec<u32>) -> DrawMesh {
+        let mu = MaterialU { color, params };
+        let mat_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM });
+        let mat_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.mat_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: mat_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tex[0]) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&tex[1]) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&tex[2]) },
+            ],
+        });
+        let ident: Vec<f32> = (0..MAX_PALETTE).flat_map(|_| skin::IDENTITY_3X4).collect();
+        let pal_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&ident), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
+        let pal_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.pal_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: pal_buf.as_entire_binding() }] });
+        let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
+        let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(idx), usage: wgpu::BufferUsages::INDEX });
+        DrawMesh { vb, ib, icount: idx.len() as u32, mat_bg, pal_buf, pal_bg, blend, skinned, palette, vertices: verts }
+    }
+
+    /// Sube una malla procedural (tira con reinicio 0xFFFF) como un `Model` de una sola malla.
+    pub fn upload_mesh(&mut self, assets: &mut Assets, verts: Vec<Vertex>, strip: &[u16], mat: &ProcMaterial) -> Model {
+        let mut tex = [self.white.clone(), self.white.clone(), self.white.clone()];
+        let (mut ok, mut missing) = (0, Vec::new());
+        for (i, n) in mat.textures.iter().enumerate() {
+            if let Some(n) = n {
+                match self.color_texture(assets, n) {
+                    Some(t) => {
+                        tex[i] = t;
+                        ok += 1;
+                    }
+                    None => missing.push(n.clone()),
+                }
+            }
+        }
+        let params = [0.0, if mat.terrain { 1.0 } else { 0.0 }, 0.0, 0.0];
+        let d = self.make_draw(verts, strip, mat.color, params, mat.blend, &tex, false, Vec::new());
+        Model { draws: vec![d], textures_ok: ok, textures_missing: missing }
+    }
+
     fn color_texture(&mut self, assets: &mut Assets, name: &str) -> Option<wgpu::TextureView> {
         if !self.cache.contains_key(name) {
             let v = assets.read_texture(name).and_then(|b| self.upload_dds(&b, name));
@@ -270,6 +368,10 @@ impl Renderer {
                 continue;
             }
             let mat = g.materials.get(m.material as usize);
+            // Mallas auxiliares sin textura (`hide_*`, volúmenes de colisión): fuera si `skip_untextured`.
+            if self.skip_untextured && g.texture(m.material, SLOT_COLOR).is_none() {
+                continue;
+            }
             if !self.outlines && mat.is_some_and(|x| x.name.starts_with("MTR_line")) {
                 continue;
             }
@@ -287,27 +389,8 @@ impl Renderer {
                 },
                 None => self.white.clone(),
             };
-            let mu = MaterialU { color, params };
-            let mat_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM });
-            let mat_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.mat_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: mat_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tex) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                ],
-            });
-            let ident: Vec<f32> = (0..MAX_PALETTE).flat_map(|_| skin::IDENTITY_3X4).collect();
-            let pal_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&ident), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
-            let pal_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.pal_bgl,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: pal_buf.as_entire_binding() }],
-            });
-            let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
-            let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
-            draws.push(DrawMesh { vb, ib, icount: idx.len() as u32, mat_bg, pal_buf, pal_bg, blend, skinned: vertex::is_skinned(m), palette: m.palette.clone(), vertices: verts });
+            let t = [tex.clone(), self.white.clone(), self.white.clone()];
+            draws.push(self.make_draw(verts, &idx, color, params, blend, &t, vertex::is_skinned(m), m.palette.clone()));
         }
         Model { draws, textures_ok: ok, textures_missing: missing }
     }
@@ -320,13 +403,37 @@ impl Renderer {
 
     /// Dibuja el modelo a `w`x`h` y devuelve RGBA8 (sRGB) de la imagen final.
     pub fn render(&self, model: &Model, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
+        self.render_scene(&[Instance { model, xf: None }], &Env::default(), cam, w, h)
+    }
+
+    /// Dibuja varias instancias (cada una con su matriz de modelo) con el entorno `env`.
+    /// Opacas primero, luego mezcla alfa de atrás adelante y aditivas.
+    pub fn render_scene(&self, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
         let d = &self.device;
         let globals = Globals {
             viewproj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
-            light_dir: [0.4, 0.8, 0.5, 0.75],
-            sky: [0.70, 0.74, 0.82, 0.0],
-            ground: [0.30, 0.27, 0.25, 0.0],
+            light_dir: env.light_dir,
+            sky: [env.sky[0], env.sky[1], env.sky[2], 0.0],
+            ground: [env.ground[0], env.ground[1], env.ground[2], 0.0],
+            eye: [cam.eye.x, cam.eye.y, cam.eye.z, 0.0],
+            fog: [env.fog_color[0], env.fog_color[1], env.fog_color[2], 0.0],
+            fogp: [env.fog_start, env.fog_end, 0.0, 0.0],
         };
+        // Una paleta por instancia: todas las entradas = matriz de modelo (3x4 fila-mayor).
+        let pals: Vec<Option<(wgpu::Buffer, wgpu::BindGroup)>> = insts
+            .iter()
+            .map(|i| {
+                let c = i.xf?.to_cols_array_2d();
+                let m: Mat3x4 = std::array::from_fn(|k| c[k % 4][k / 4]);
+                let data: Vec<f32> = (0..MAX_PALETTE).flat_map(|_| m).collect();
+                let buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::UNIFORM });
+                let bg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.pal_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }] });
+                Some((buf, bg))
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..insts.len()).collect();
+        let dist = |i: usize| insts[i].xf.map_or(0.0, |x| x.w_axis.truncate().distance(cam.eye));
+        order.sort_by(|&a, &b| dist(b).total_cmp(&dist(a)));
         let gbuf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&globals), usage: wgpu::BufferUsages::UNIFORM });
         let gbg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.globals_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: gbuf.as_entire_binding() }] });
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
@@ -345,7 +452,7 @@ impl Renderer {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &msaa,
                     resolve_target: Some(&rview),
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.07, g: 0.08, b: 0.10, a: 1.0 }), store: wgpu::StoreOp::Discard },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: env.clear[0] as f64, g: env.clear[1] as f64, b: env.clear[2] as f64, a: 1.0 }), store: wgpu::StoreOp::Discard },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
@@ -357,12 +464,14 @@ impl Renderer {
             pass.set_bind_group(0, &gbg, &[]);
             for mode in [Blend::Opaque, Blend::Alpha, Blend::Additive] {
                 pass.set_pipeline(&self.pipelines[mode as usize]);
-                for dm in model.draws.iter().filter(|x| x.blend == mode) {
-                    pass.set_bind_group(1, &dm.mat_bg, &[]);
-                    pass.set_bind_group(2, &dm.pal_bg, &[]);
-                    pass.set_vertex_buffer(0, dm.vb.slice(..));
-                    pass.set_index_buffer(dm.ib.slice(..), wgpu::IndexFormat::Uint16);
-                    pass.draw_indexed(0..dm.icount, 0, 0..1);
+                for &ii in &order {
+                    for dm in insts[ii].model.draws.iter().filter(|x| x.blend == mode) {
+                        pass.set_bind_group(1, &dm.mat_bg, &[]);
+                        pass.set_bind_group(2, pals[ii].as_ref().map_or(&dm.pal_bg, |p| &p.1), &[]);
+                        pass.set_vertex_buffer(0, dm.vb.slice(..));
+                        pass.set_index_buffer(dm.ib.slice(..), wgpu::IndexFormat::Uint16);
+                        pass.draw_indexed(0..dm.icount, 0, 0..1);
+                    }
                 }
             }
         }

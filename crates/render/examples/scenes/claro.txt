@@ -1,0 +1,60 @@
+# Claro con estanque, acantilado y cabañas (composición inspirada en la referencia). Unidades: metros; +X derecha, -Z hacia el fondo.
+# camera yaw pitch dist fov  tx ty tz
+camera 0 46 50 42  2 0 -3
+sky 0.16 0.24 0.17
+fog 0.50 0.60 0.55 70 160
+sun 0.45 0.85 0.35 0.9
+hemi 0.62 0.68 0.76  0.34 0.32 0.26
+
+# terrain mitad resolución semilla amplitud metros_por_tile  hierba tierra arena
+terrain 46 250 7 0.55 3.5  grass_01_c soil_01_c sandbag_01_c
+plateau 4 -70 70 -26 6 4
+pond 22 -9 9 6.5 1.6 -0.25
+path 3.2  3 26  5 18  1 11  -3 5.5  6 3  13 -2  12 -8
+patch -15 8 3.5
+patch 8 24 3
+patch 24 4 2.5
+
+keepout 0 -3 11
+keepout -17 5 6
+keepout 4 18 6
+
+# --- cabaña A: paredes + tejado a dos aguas oscuro (cumbrera en X)
+box d04woodfloor01_c -6.5 g -2 0 5 3.0 4.2  0.55 0.42 0.30
+roof tile_13_c -6.5 3.0 -2 0 5 4.2 1.7 0.4  0.22 0.20 0.20
+box walllow01_c -6.5 g 0.15 0 1.4 2.2 0.2  0.1 0.1 0.1
+# --- cabaña B: más ancha, tejado bajo + cobertizo semicircular verde delante
+box d04woodfloor01_c 3 g -4 0 8 3.2 5  0.50 0.40 0.28
+roof rooftop_01_c 3 3.2 -4 0 8 5 0.9 0.3  0.55 0.45 0.32
+arch rooftop_01_c 3 g 0.2 90 3.2 1.7 5.5  0.28 0.62 0.36
+box d04woodfloor01_c 6.5 3.2 -4 0 0.6 1.0 0.6  0.3 0.3 0.3
+# --- caseta izquierda con tejado rojizo y panel solar
+box d04woodfloor01_c -17 g 4 0 3.4 2.6 3.4  0.62 0.55 0.45
+box tile_20_c -17 2.6 4 0 3.8 0.25 3.8  1.2 0.55 0.45
+panel tile_10_c -17 2.95 4.2 0 2.6 2.2 -25  0.25 0.3 0.45
+box walllow01_c -17 g 5.7 0 1.0 1.8 0.1  0.12 0.12 0.12
+# --- losas metálicas
+box floorbolt01_c 7 g 15 0 5 0.12 5  0.8 0.85 0.9
+box floorbolt01_c 12.2 g 15 0 5 0.12 5  0.8 0.85 0.9
+box floorbolt01_c 7 g 20.2 0 5 0.12 5  0.8 0.85 0.9
+# --- tablones sobre el agua
+box d04woodfloor01_c 12.5 -0.12 -9.5 20 0.9 0.1 2.3  0.5 0.4 0.3
+box d04woodfloor01_c 14.3 -0.12 -11.3 60 0.9 0.1 2.3  0.5 0.4 0.3
+box d04woodfloor01_c 16.6 -0.12 -12.5 70 0.9 0.1 2.3  0.5 0.4 0.3
+
+# --- acantilado: rocas del juego a lo largo del borde de la meseta
+model d07cliff01a.geom 10 g -28 10 1.6
+model d07cliff01b.geom 15 g -29 200 1.76
+model d07cliff01c.geom 20 g -30 40 1.92
+model d07cliff01a.geom 25 g -28 120 1.76
+model d07cliff01b.geom 30 g -29 300 1.92
+model d07cliff01g.geom 35 g -28 150 1.76
+model d07cliff01e.geom 40 g -29 20 1.92
+model d07cliff01d.geom 45 g -28 70 1.6
+model d07cliff01c.geom 8 g -22 50 1.12
+
+# --- árboles del juego (bordes izquierdo, inferior y superior)
+scatter treel01.geom -40 -40 -19 28 110 1 0.5 0.75
+scatter treel03.geom -40 -40 -19 28 30 2 0.5 0.7
+scatter treel01.geom -19 20 46 42 90 3 0.5 0.75
+scatter treel01.geom -40 -44 5 -30 40 4 0.5 0.7
