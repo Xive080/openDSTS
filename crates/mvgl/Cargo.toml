@@ -1,0 +1,4 @@
+[package]
+name = "mvgl"
+edition.workspace = true
+version.workspace = true
