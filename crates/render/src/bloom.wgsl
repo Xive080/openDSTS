@@ -113,10 +113,11 @@ const GAIN: vec3<f32> = vec3<f32>(0.89, 0.865, 0.745);
 const LIFT: vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);
 // multiplicadores (espacio de pantalla) aplicados solo a los tonos verdes / azul-cian
 const GR_TINT: vec3<f32> = vec3<f32>(0.92, 0.94, 0.85);
-const WA_TINT: vec3<f32> = vec3<f32>(0.80, 0.90, 0.92);
+const WA_TINT: vec3<f32> = vec3<f32>(0.70, 0.865, 0.90);
 fn grade_photo(lin: vec3<f32>) -> vec3<f32> {
     var g = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
-    g = g * GAIN + LIFT * (1.0 - g);
+    let s0 = rgb2hsv(clamp(g, vec3<f32>(0.0), vec3<f32>(1.0))).y;
+    g = g * mix(vec3<f32>(0.90, 0.88, 0.90), GAIN, smoothstep(0.04, 0.22, s0)) + LIFT * (1.0 - g);
     let h = rgb2hsv(clamp(g, vec3<f32>(0.0), vec3<f32>(1.0)));
     let wg = smoothstep(0.14, 0.20, h.x) * (1.0 - smoothstep(0.38, 0.46, h.x)) * smoothstep(0.05, 0.25, h.y);
     let wb = smoothstep(0.46, 0.52, h.x) * (1.0 - smoothstep(0.66, 0.74, h.x)) * smoothstep(0.05, 0.25, h.y);
@@ -126,8 +127,9 @@ fn grade_photo(lin: vec3<f32>) -> vec3<f32> {
     let lg = dot(g, vec3<f32>(0.2126, 0.7152, 0.0722));
     let warm = (1.0 - smoothstep(0.08, 0.14, h.x)) * smoothstep(0.08, 0.25, h.y);
     let dark_green = wg * (1.0 - smoothstep(0.22, 0.42, lg));
-    let k = 1.0 + 0.20 * warm + 0.22 * dark_green - 0.30 * wb;
-    g = mix(vec3<f32>(lg), g, k) * (1.0 + 0.14 * wb);
+    let k = 1.0 + 0.12 * warm + 0.0 * dark_green - 0.12 * wb;
+    let bright_green = wg * smoothstep(0.30, 0.48, lg);   // hierba abierta (clara), no copas
+    g = mix(vec3<f32>(lg), g, k) * (1.0 + 0.24 * wb) * mix(vec3<f32>(1.0), vec3<f32>(1.04, 1.03, 0.99), bright_green);
     return pow(max(g, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
