@@ -8,5 +8,6 @@ description = "Ventana interactiva (winit + wgpu) y modo headless para recorrer 
 render = { path = "../render" }
 world = { path = "../world" }
 collide = { path = "../collide" }
+gltf = { path = "../gltf" }
 glam = "0.29"
 winit = "0.30"

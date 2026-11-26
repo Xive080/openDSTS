@@ -44,6 +44,10 @@ struct Cfg {
 struct Session {
     map: MapScene,
     player: Model,
+    /// Protagonista (GLB con piezas articuladas); si existe sustituye al cilindro provisional.
+    hero: Option<render::gltf_scene::GltfModel>,
+    walk: f32,
+    last_xz: (f32, f32),
     game: Game,
     env: Env,
     /// Entorno de día guardado mientras el modo noche está activo.
@@ -105,15 +109,49 @@ fn make_session(r: &mut Renderer, cfg: &Cfg) -> Result<Session, String> {
     };
     let game = Game::new(mesh, map.triggers.clone(), spawn, yaw);
     let player = player_model(r, &mut assets);
+    let hero_path = opt(&cfg.args, "--hero").unwrap_or_else(|| "/home/deck/DSTS-textures/maps/obj/protagonista.glb".into());
+    let hero = gltf::Gltf::load(std::path::Path::new(&hero_path)).ok().map(|sc| r.load_gltf(&sc, render::gltf_scene::GltfOptions::default()));
+    let mut game = game;
+    if hero.is_some() {
+        game.cam_height = 1.15;
+        game.cam_dist = 3.2;
+        game.cam_pitch = 14f32.to_radians();
+        if let Some(v) = opt(&cfg.args, "--hero-cam") {
+            let n: Vec<f32> = v.split(',').map(|x| x.parse().expect("--hero-cam dist,altura,pitch°")).collect();
+            game.cam_dist = n[0];
+            game.cam_height = n[1];
+            game.cam_pitch = n[2].to_radians();
+        }
+    }
     let env = map.env;
-    Ok(Session { fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, post: opts.post, tiles: opts.tiles, map, player, game, t: 0.0, held: Input::default(), frame: 0 })
+    Ok(Session { fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0 })
 }
 
 impl Session {
     fn instances(&self) -> Vec<Instance<'_>> {
         let mut v = self.map.render_instances();
         if !self.game.free {
-            v.push(Instance { model: &self.player, xf: Some(self.game.player_xf()) });
+            match &self.hero {
+                Some(h) => {
+                    let root = self.game.player_xf();
+                    let moving = self.held.fwd != 0.0 || self.held.right != 0.0;
+                    let (sw, bob) = if moving { (self.walk.sin(), self.walk.sin().abs()) } else { (0.0, 0.0) };
+                    let breathe = (self.t * 2.0).sin() * 0.004;
+                    for gi in &h.instances {
+                        let (a, dy) = match gi.name.as_str() {
+                            n if n.starts_with("pierna_I") => (-0.62 * sw, 0.0),
+                            n if n.starts_with("pierna_D") => (0.62 * sw, 0.0),
+                            n if n.starts_with("brazo_I") => (0.50 * sw, 0.0),
+                            n if n.starts_with("brazo_D") => (-0.50 * sw, 0.0),
+                            n if n.starts_with("torso") => (0.0, 0.035 * bob + breathe),
+                            _ => (0.0, 0.0),
+                        };
+                        let xf = Mat4::from_translation(Vec3::Y * dy) * gi.xf * Mat4::from_rotation_x(a);
+                        v.push(Instance { model: &h.meshes[gi.mesh], xf: Some(root * xf) });
+                    }
+                }
+                None => v.push(Instance { model: &self.player, xf: Some(self.game.player_xf()) }),
+            }
         }
         v
     }
@@ -167,6 +205,10 @@ impl Session {
         }
         self.t += dt;
         self.frame += 1;
+        let p = self.game.pos();
+        let d = ((p.x - self.last_xz.0).powi(2) + (p.z - self.last_xz.1).powi(2)).sqrt();
+        self.last_xz = (p.x, p.z);
+        self.walk += d * 4.6; // ~1,4 rad por metro: zancada corta de personaje bajito
     }
     /// Mide `n` fotogramas fuera de pantalla (incluye la lectura a CPU).
     fn screenshot_timing(&self, r: &Renderer, (w, h): (u32, u32), n: u32) {
@@ -262,12 +304,50 @@ fn record(s: &mut Session, r: &Renderer, cfg: &Cfg, dir: &str) {
     println!("{} fotogramas en {dir}", n + 1);
 }
 
+/// Graba una caminata en tercera persona: el guion (`--script`) mueve al personaje y la cámara orbital lo sigue.
+fn record_walk(s: &mut Session, r: &Renderer, cfg: &Cfg, dir: &str) {
+    let fps: f32 = opt(&cfg.args, "--fps").map_or(30.0, |x| x.parse().expect("--fps N"));
+    let speed: f32 = opt(&cfg.args, "--speed").map_or(1.0, |x| x.parse().expect("--speed 0..1"));
+    let secs: f32 = opt(&cfg.args, "--secs").map_or(20.0, |x| x.parse().expect("--secs S"));
+    std::fs::create_dir_all(dir).unwrap();
+    // la cámara sigue con retraso suave al rumbo del personaje (como un juego en 3.ª persona)
+    let n = (secs * fps) as u32;
+    let sub = (60.0 / fps).round().max(1.0) as u32;
+    let dt = 1.0 / (fps * sub as f32);
+    let mut t = 0.0f32;
+    for f in 0..n {
+        for _ in 0..sub {
+            let (dy, dp, keys) = cfg.script.instant(t, t + dt);
+            if dy != 0.0 || dp != 0.0 {
+                s.game.look(-dy, dp);
+            }
+            for k in keys {
+                s.press(&k);
+            }
+            s.step(dt * speed, cfg.script.held(t)); // el controlador normaliza la entrada: se camina más despacio ralentizando su reloj
+            t += dt;
+        }
+        r.anim_time.set(t);
+        if f % (fps as u32).max(1) == 0 {
+            let p = s.game.pos();
+            println!("t={t:.1} x={:.1} z={:.1}", p.x, p.z);
+        }
+        let img = r.render_scene_ex(&s.instances(), &s.env, &s.game.camera(), cfg.size.0, cfg.size.1, &s.extras());
+        std::fs::write(format!("{dir}/f_{f:05}.png"), encode_png(cfg.size.0, cfg.size.1, &img)).unwrap();
+    }
+    println!("{n} fotogramas en {dir}");
+}
+
 fn headless(cfg: Cfg) {
     let mut r = Renderer::new().expect("wgpu");
     println!("GPU: {}", r.adapter_name);
     let mut s = make_session(&mut r, &cfg).unwrap_or_else(|e| panic!("{e}"));
     if let Some(dir) = opt(&cfg.args, "--record") {
         record(&mut s, &r, &cfg, &dir);
+        return;
+    }
+    if let Some(dir) = opt(&cfg.args, "--record-walk") {
+        record_walk(&mut s, &r, &cfg, &dir);
         return;
     }
     let frames = cfg.frames.unwrap_or(300);

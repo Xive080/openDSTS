@@ -38,6 +38,8 @@ pub struct Game {
     pub cam_yaw: f32,
     pub cam_pitch: f32,
     pub cam_dist: f32,
+    /// Altura (m) sobre los pies a la que mira la cámara orbital.
+    pub cam_height: f32,
     pub free: bool,
     free_eye: Vec3,
     acc: f32,
@@ -59,6 +61,7 @@ impl Game {
             cam_yaw: spawn_yaw + std::f32::consts::PI,
             cam_pitch: 18f32.to_radians(),
             cam_dist: 5.0,
+            cam_height: 1.4,
             free: false,
             free_eye: Vec3::ZERO,
             acc: 0.0,
@@ -98,7 +101,7 @@ impl Game {
         if self.free {
             return (self.free_eye, self.free_eye - d);
         }
-        let target = self.pos() + Vec3::Y * 1.4;
+        let target = self.pos() + Vec3::Y * self.cam_height;
         // acercar la cámara si hay geometría entre el personaje y el ojo
         let ray = Ray { origin: cv(target), dir: cv(d) };
         let dist = match self.mesh.raycast(&ray, self.cam_dist) {
