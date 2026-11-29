@@ -10,6 +10,8 @@
 mod convert;
 mod load;
 pub mod math;
+pub mod obj;
+pub mod skin;
 
 pub use convert::{to_engine_space, AxisConvention};
 pub use math::Mat4;

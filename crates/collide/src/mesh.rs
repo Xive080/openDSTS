@@ -46,6 +46,24 @@ pub fn push_box(positions: &mut Vec<Vec3>, indices: &mut Vec<u32>, b: &Aabb) {
     }
 }
 
+/// Fuente de triángulos consultable por AABB y por rayo (malla única o mundo con instancias).
+pub trait TriSource {
+    /// Añade a `out` los triángulos (en mundo) cuyo AABB solapa `b`.
+    fn tris_in(&self, b: &Aabb, out: &mut Vec<[Vec3; 3]>);
+    fn raycast(&self, ray: &Ray, max_t: f32) -> Option<Hit>;
+}
+
+impl TriSource for TriMesh {
+    fn tris_in(&self, b: &Aabb, out: &mut Vec<[Vec3; 3]>) {
+        let mut c = vec![];
+        self.query_aabb(b, &mut c);
+        out.extend(c.into_iter().map(|i| self.tris[i]));
+    }
+    fn raycast(&self, ray: &Ray, max_t: f32) -> Option<Hit> {
+        TriMesh::raycast(self, ray, max_t)
+    }
+}
+
 impl TriMesh {
     /// Construye desde posiciones e índices (de tres en tres; los índices fuera de rango se ignoran).
     pub fn new(positions: &[Vec3], indices: &[u32]) -> TriMesh {

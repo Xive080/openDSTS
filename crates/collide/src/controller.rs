@@ -1,5 +1,5 @@
 //! Controlador de personaje en tercera persona (cápsula cinemática) con paso fijo.
-use crate::mesh::TriMesh;
+use crate::mesh::TriSource;
 use crate::shapes::{closest_point_triangle, Capsule};
 use world::math::Vec3;
 
@@ -51,20 +51,19 @@ impl Controller {
     }
 
     /// ¿Hay solape real (más allá del colchón) en `p`?
-    fn overlaps(&self, mesh: &TriMesh, p: Vec3) -> bool {
+    fn overlaps(&self, mesh: &(impl TriSource + ?Sized), p: Vec3) -> bool {
         let r = self.params.radius;
         let mut cand = vec![];
-        mesh.query_aabb(&Self::capsule_at(&self.params, p).aabb(), &mut cand);
+        mesh.tris_in(&Self::capsule_at(&self.params, p).aabb(), &mut cand);
         Self::capsule_at(&self.params, p).spheres().iter().any(|&c| {
-            cand.iter().any(|&i| {
-                let t = mesh.triangle(i);
+            cand.iter().any(|t| {
                 (c - closest_point_triangle(c, t[0], t[1], t[2])).len() < r - 1e-4
             })
         })
     }
 
     /// Saca la cápsula de la geometría; devuelve (normal de suelo caminable, hubo techo).
-    fn resolve(&self, mesh: &TriMesh, p: &mut Vec3, ground_cos: f32) -> (Option<Vec3>, bool) {
+    fn resolve(&self, mesh: &(impl TriSource + ?Sized), p: &mut Vec3, ground_cos: f32) -> (Option<Vec3>, bool) {
         let r = self.params.radius;
         let offs: Vec<Vec3> = Self::capsule_at(&self.params, Vec3::ZERO).spheres();
         let (mut ground, mut ceiling) = (None, false);
@@ -73,11 +72,10 @@ impl Controller {
         // compartido entre dos triángulos coplanares no empuja en dirección oblicua.
         for _ in 0..16 {
             cand.clear();
-            mesh.query_aabb(&Self::capsule_at(&self.params, *p).aabb().inflate(EPS * 2.0), &mut cand);
+            mesh.tris_in(&Self::capsule_at(&self.params, *p).aabb().inflate(EPS * 2.0), &mut cand);
             let mut deepest: Option<(f32, Vec3)> = None;
             for &o in &offs {
-                for &i in &cand {
-                    let t = mesh.triangle(i);
+                for t in &cand {
                     let c = *p + o;
                     let q = closest_point_triangle(c, t[0], t[1], t[2]);
                     let d = c - q;
@@ -101,7 +99,7 @@ impl Controller {
     }
 
     /// Un paso de simulación. `move_vel`: velocidad deseada horizontal (se ignora Y).
-    pub fn step(&mut self, mesh: &TriMesh, dt: f32, move_vel: Vec3, jump: bool) {
+    pub fn step(&mut self, mesh: &(impl TriSource + ?Sized), dt: f32, move_vel: Vec3, jump: bool) {
         let delta = Vec3::new(move_vel.x, 0.0, move_vel.z) * dt;
         let start = self.pos;
         let mut p1 = start + delta;
@@ -151,7 +149,7 @@ impl Controller {
     }
 
     /// Avanza `frame_dt` con paso fijo usando un acumulador del llamador; devuelve pasos dados.
-    pub fn advance(&mut self, mesh: &TriMesh, acc: &mut f32, frame_dt: f32, move_vel: Vec3, jump: bool) -> u32 {
+    pub fn advance(&mut self, mesh: &(impl TriSource + ?Sized), acc: &mut f32, frame_dt: f32, move_vel: Vec3, jump: bool) -> u32 {
         *acc += frame_dt.min(0.25);
         let (mut n, mut j) = (0, jump);
         while *acc >= Self::DT {
@@ -167,7 +165,7 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::push_box;
+    use crate::mesh::{push_box, TriMesh};
     use crate::shapes::Aabb;
 
     fn escena(boxes: &[Aabb]) -> TriMesh {
