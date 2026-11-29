@@ -8,6 +8,10 @@ pub struct Assets {
 }
 
 impl Assets {
+    /// Sin ningún archivo: para mallas procedurales y glTF que no leen datos de juego.
+    pub fn empty() -> Self {
+        Self { archives: Vec::new() }
+    }
     /// Abre `patch.dx11.mvgl` y `app_0.dx11.mvgl` de la carpeta `gamedata` (los que existan).
     pub fn open_gamedata(dir: impl AsRef<Path>) -> std::io::Result<Self> {
         let mut archives = Vec::new();

@@ -18,6 +18,7 @@ pub mod lighting;
 pub mod png;
 pub mod present;
 pub mod proc;
+pub mod debug_draw;
 pub mod scene;
 pub mod terrain;
 pub mod skin;
@@ -832,6 +833,11 @@ impl Renderer {
 
     /// Sube una malla procedural (tira con reinicio 0xFFFF) como un `Model` de una sola malla.
     pub fn upload_mesh(&mut self, assets: &mut Assets, verts: Vec<Vertex>, strip: &[u16], mat: &ProcMaterial) -> Model {
+        self.upload_mesh_ex(assets, verts, strip, mat, false)
+    }
+
+    /// Como [`Renderer::upload_mesh`]; con `unlit` el color sale tal cual (sin iluminación ni sombras): ayudas de depuración.
+    pub fn upload_mesh_ex(&mut self, assets: &mut Assets, verts: Vec<Vertex>, strip: &[u16], mat: &ProcMaterial, unlit: bool) -> Model {
         let mut tex = [self.white.clone(), self.white.clone(), self.white.clone()];
         let (mut ok, mut missing) = (0, Vec::new());
         for (i, n) in mat.textures.iter().enumerate() {
@@ -846,7 +852,8 @@ impl Renderer {
             }
         }
         let params = [0.0, if mat.terrain { 1.0 } else { 0.0 }, 0.0, 0.0];
-        let ex = self.neutral_extra(Vec::new(), mat.blend == Blend::Opaque);
+        let mut ex = self.neutral_extra(Vec::new(), mat.blend == Blend::Opaque && !unlit);
+        ex.unlit = unlit;
         let d = self.make_draw(verts, Idx::Strip(strip), mat.color, params, mat.blend, &tex, false, Vec::new(), ex);
         let caster_aabb = caster_bounds(std::slice::from_ref(&d));
         Model { draws: vec![d], textures_ok: ok, textures_missing: missing, caster_aabb }
