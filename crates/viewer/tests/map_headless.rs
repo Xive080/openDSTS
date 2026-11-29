@@ -56,7 +56,7 @@ fn diff_px(a: &[u8], b: &[u8]) -> usize {
     a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count()
 }
 
-const CAM: &str = "pan@0.1=0,95;space@0.1-1.3;w@1.3-1.6";
+const CAM: &str = "pan@0.1=0,95;e@0.1-1.3;w@1.3-1.6";
 
 #[test]
 fn capas_de_colision_luces_y_triggers_cambian_la_imagen_y_el_informe_se_escribe() {

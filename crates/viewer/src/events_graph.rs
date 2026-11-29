@@ -35,6 +35,8 @@ pub struct Node {
     pub slot: usize,
     /// Resumen de sus disparadores.
     pub whens: String,
+    /// Posición fijada a mano (del fichero lateral de disposición); `None` = la de la rejilla automática.
+    pub pos: Option<(f32, f32)>,
 }
 
 /// Arista dirigida entre índices de nodo.
@@ -66,7 +68,7 @@ pub fn build(sc: &Script, issues: &[Issue]) -> Graph {
     let idx: BTreeMap<&str, usize> = sc.events.iter().enumerate().map(|(i, e)| (e.name.as_str(), i)).collect();
     for e in &sc.events {
         let whens = e.whens.iter().map(|w| format!("{} {}", w.kind.word(), w.name)).collect::<Vec<_>>().join(", ");
-        g.nodes.push(Node { name: e.name.clone(), line: e.line, ghost: false, orphan: false, loops: false, layer: 0, slot: 0, whens });
+        g.nodes.push(Node { name: e.name.clone(), line: e.line, ghost: false, orphan: false, loops: false, layer: 0, slot: 0, whens, pos: None });
     }
     let mut seen: BTreeSet<(usize, usize, EdgeKind)> = BTreeSet::new();
     let mut ghosts: BTreeMap<String, usize> = BTreeMap::new();
@@ -79,7 +81,7 @@ pub fn build(sc: &Script, issues: &[Issue]) -> Graph {
             None => {
                 let n = g.nodes.len();
                 let t = *ghosts.entry(target.to_string()).or_insert_with(|| {
-                    g.nodes.push(Node { name: target.to_string(), line: 0, ghost: true, orphan: false, loops: false, layer: 0, slot: 0, whens: String::new() });
+                    g.nodes.push(Node { name: target.to_string(), line: 0, ghost: true, orphan: false, loops: false, layer: 0, slot: 0, whens: String::new(), pos: None });
                     n
                 });
                 (t, true)
@@ -230,6 +232,9 @@ impl Graph {
     /// Rectángulo del nodo en unidades del grafo.
     pub fn node_rect(&self, i: usize) -> (f32, f32, f32, f32) {
         let n = &self.nodes[i];
+        if let Some((x, y)) = n.pos {
+            return (x, y, NODE_W, NODE_H);
+        }
         (n.layer as f32 * (NODE_W + GAP_X), n.slot as f32 * (NODE_H + GAP_Y), NODE_W, NODE_H)
     }
     /// Extensión total (ancho, alto).
@@ -240,6 +245,19 @@ impl Graph {
             max = (max.0.max(x + w), max.1.max(y + h + GAP_Y * 0.9));
         }
         max
+    }
+    /// Esquinas (mínima, máxima) que abarcan todos los nodos, en unidades del grafo.
+    pub fn bounds(&self) -> ((f32, f32), (f32, f32)) {
+        if self.nodes.is_empty() {
+            return ((0.0, 0.0), (NODE_W, NODE_H));
+        }
+        let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+        for i in 0..self.nodes.len() {
+            let (x, y, w, h) = self.node_rect(i);
+            lo = (lo.0.min(x), lo.1.min(y));
+            hi = (hi.0.max(x + w), hi.1.max(y + h + GAP_Y * 0.9));
+        }
+        (lo, hi)
     }
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.nodes.iter().position(|n| n.name == name)
@@ -255,9 +273,10 @@ pub struct View {
 impl View {
     /// Encaja el grafo entero en `area` (con margen).
     pub fn fit(g: &Graph, area: Rect) -> View {
-        let (w, h) = g.extent();
+        let (lo, hi) = g.bounds();
+        let (w, h) = (hi.0 - lo.0, hi.1 - lo.1);
         let z = ((area.w - 40.0) / w).min((area.h - 40.0) / h).clamp(0.2, 1.4);
-        View { pan: (area.x + (area.w - w * z) / 2.0, area.y + (area.h - h * z) / 2.0), zoom: z }
+        View { pan: (area.x + (area.w - w * z) / 2.0 - lo.0 * z, area.y + (area.h - h * z) / 2.0 - lo.1 * z), zoom: z }
     }
 }
 
@@ -265,13 +284,73 @@ impl View {
 #[derive(Default)]
 pub struct Marks<'a> {
     pub selected: Option<usize>,
+    /// Índice de la arista seleccionada.
+    pub edge: Option<usize>,
     /// Evento en ejecución en el depurador.
     pub running: Option<&'a str>,
     /// Eventos que reaccionan al último disparador.
     pub reacting: &'a [String],
 }
 
-fn seg(ui: &mut Ui, a: (f32, f32), b: (f32, f32), t: f32, c: [f32; 4]) {
+/// Rectángulo del «puerto» de salida de un nodo (círculo en su borde derecho): arrastrar desde él crea una arista.
+pub fn port_rect(r: Rect) -> Rect {
+    let d = (r.h * 0.28).max(8.0);
+    Rect::new(r.x + r.w - d * 0.5, r.y + r.h / 2.0 - d / 2.0, d, d)
+}
+
+/// Rectángulos de pantalla de todos los nodos para una vista.
+pub fn screen_rects(g: &Graph, view: View) -> Vec<Rect> {
+    (0..g.nodes.len())
+        .map(|i| {
+            let (x, y, w, h) = g.node_rect(i);
+            Rect::new(view.pan.0 + x * view.zoom, view.pan.1 + y * view.zoom, w * view.zoom, h * view.zoom)
+        })
+        .collect()
+}
+
+/// Los cuatro puntos del camino de la arista `k` (pantalla); la misma geometría la usan el dibujo y la selección por clic.
+pub fn edge_points(g: &Graph, rects: &[Rect], k: usize, z: f32) -> [(f32, f32); 4] {
+    let e = &g.edges[k];
+    let (a, b) = (rects[e.from], rects[e.to]);
+    // desplaza las aristas paralelas para que no se tapen
+    let off = ((k % 5) as f32 - 2.0) * 3.0 * z;
+    if !e.back {
+        let p0 = (a.x + a.w, a.y + a.h / 2.0 + off);
+        let p1 = (b.x, b.y + b.h / 2.0 + off);
+        let mx = p0.0 + (GAP_X * z) * 0.5 + off;
+        [p0, (mx, p0.1), (mx, p1.1), p1]
+    } else {
+        let low = a.y.max(b.y) + a.h + (14.0 + (k % 4) as f32 * 5.0) * z;
+        let p0 = (a.x + a.w / 2.0 + off, a.y + a.h);
+        let p1 = (b.x + b.w / 2.0 + off, b.y + b.h);
+        [p0, (p0.0, low), (p1.0, low), p1]
+    }
+}
+
+/// Arista más cercana al punto `m` (pantalla) a menos de `tol`, si la hay.
+pub fn hit_edge(g: &Graph, view: View, m: (f32, f32), tol: f32) -> Option<usize> {
+    let rects = screen_rects(g, view);
+    let mut best: Option<(f32, usize)> = None;
+    for (k, e) in g.edges.iter().enumerate() {
+        if e.from == e.to {
+            continue;
+        }
+        let pts = edge_points(g, &rects, k, view.zoom);
+        for w in pts.windows(2) {
+            let (x0, x1) = (w[0].0.min(w[1].0), w[0].0.max(w[1].0));
+            let (y0, y1) = (w[0].1.min(w[1].1), w[0].1.max(w[1].1));
+            let dx = (x0 - m.0).max(0.0).max(m.0 - x1);
+            let dy = (y0 - m.1).max(0.0).max(m.1 - y1);
+            let d = (dx * dx + dy * dy).sqrt();
+            if d <= tol && best.map_or(true, |b| d < b.0) {
+                best = Some((d, k));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+pub fn seg(ui: &mut Ui, a: (f32, f32), b: (f32, f32), t: f32, c: [f32; 4]) {
     let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
     let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
     ui.fill_rect(Rect::new(x0 - t / 2.0, y0 - t / 2.0, (x1 - x0) + t, (y1 - y0) + t), c);
@@ -303,33 +382,30 @@ pub fn draw(ui: &mut Ui, g: &Graph, view: View, area: Rect, marks: &Marks) -> Ve
     let th = (2.0 * z.max(0.6)).max(1.5);
     // aristas
     for (k, e) in g.edges.iter().enumerate() {
-        let (a, b) = (rects[e.from], rects[e.to]);
-        let c = edge_color(e);
-        // desplaza las aristas paralelas para que no se tapen
-        let off = ((k % 5) as f32 - 2.0) * 3.0 * z;
         if e.from == e.to {
             continue;
         }
+        let mut c = edge_color(e);
+        let sel = marks.edge == Some(k);
+        let t = if sel { th * 2.2 } else { th };
+        if sel {
+            c = [1.0, 1.0, 1.0, 1.0];
+        }
+        let pts = edge_points(g, &rects, k, z);
         if !e.back {
-            let p0 = (a.x + a.w, a.y + a.h / 2.0 + off);
-            let p1 = (b.x, b.y + b.h / 2.0 + off);
-            let mx = p0.0 + (g.layers_gap() * z) * 0.5 + off;
-            let pts = [p0, (mx, p0.1), (mx, p1.1), p1];
             for w in pts.windows(2) {
                 if inside(w[0]) || inside(w[1]) {
-                    seg(ui, w[0], w[1], th, c);
+                    seg(ui, w[0], w[1], t, c);
                 }
             }
+            let p1 = pts[3];
             ui.fill_rect(Rect::new(p1.0 - 8.0 * z.max(0.7), p1.1 - 4.0 * z.max(0.7), 8.0 * z.max(0.7), 8.0 * z.max(0.7)), c);
         } else {
-            // por debajo de ambos nodos
-            let low = a.y.max(b.y) + a.h + (14.0 + (k % 4) as f32 * 5.0) * z;
-            let p0 = (a.x + a.w / 2.0 + off, a.y + a.h);
-            let p1 = (b.x + b.w / 2.0 + off, b.y + b.h);
-            let pts = [p0, (p0.0, low), (p1.0, low), p1];
+            let cc = if sel { c } else { [c[0], c[1], c[2], 0.6] };
             for w in pts.windows(2) {
-                seg(ui, w[0], w[1], th, [c[0], c[1], c[2], 0.6]);
+                seg(ui, w[0], w[1], t, cc);
             }
+            let p1 = pts[3];
             ui.fill_rect(Rect::new(p1.0 - 4.0 * z.max(0.7), p1.1, 8.0 * z.max(0.7), 8.0 * z.max(0.7)), c);
         }
     }
@@ -366,14 +442,12 @@ pub fn draw(ui: &mut Ui, g: &Graph, view: View, area: Rect, marks: &Marks) -> Ve
             let tag = if n.ghost { "(no existe)".to_string() } else if n.loops { "bucle sin espera".to_string() } else if n.orphan { "huerfano".to_string() } else { n.whens.clone() };
             ui.text(r.x + 8.0 * z, r.y + 32.0 * z, &fit(&tag, st.size), &st, None);
         }
+        if !n.ghost {
+            let pr = port_rect(r);
+            ui.rounded_rect(pr, pr.w / 2.0, [0.25, 0.5, 0.85, 1.0], 1.0, [1.0, 1.0, 1.0, 0.8]);
+        }
     }
     rects
-}
-
-impl Graph {
-    fn layers_gap(&self) -> f32 {
-        GAP_X
-    }
 }
 
 #[cfg(test)]

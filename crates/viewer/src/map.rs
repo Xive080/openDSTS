@@ -9,22 +9,35 @@
 //! * Jugador (pestaña «Jugador»): cápsula del controlador de `collide` que cae y camina con las flechas (espacio salta);
 //!   muestra suelo, normal y altura; registra caídas al vacío y busca huecos con rayos en cuadrícula.
 //! * Informe (pestaña «Informe»): validación del mapa (ver [`check`]), también con `--report fichero.txt`.
+//! * Selección por clic: un clic (sin arrastrar) en la escena lanza un rayo desde la cámara (ver [`pick`]) contra formas
+//!   proxy de entidades, triggers, luces, spawns, props y emisores (cajas orientadas para triggers, colliders y
+//!   `proc:box`; esferas para el resto, engrosadas a ~8 px para poder pinchar lo pequeño). Gana lo más cercano, con
+//!   prioridad para lo que no es `custom` (así un suelo no tapa lo que hay encima). La selección se resalta en blanco
+//!   (forma proxy, cruz y nombre) y el panel salta a «Entidad» con sus propiedades. En esa pestaña, Intro o doble clic
+//!   en la lista (y «Camara aqui») teletransporta la cámara a la entidad con encuadre según su tamaño; «Spawn
+//!   siguiente» recorre los spawns y se coloca detrás de cada uno mirando donde mira.
+//! * Edición básica: la entidad seleccionada (sin padre) se mueve y gira con los botones del panel o arrastrando las
+//!   puntas de los ejes del gizmo; hay deshacer. «Guardar» escribe el `.dmap` con la forma canónica de `world`
+//!   ([`World`]'s `Display`) solo si el fichero no tiene comentarios (la forma canónica los perdería) y la ida y vuelta
+//!   `parse(display(w)) == w` es exacta; antes deja una copia `.bak`. Si no, el panel explica por qué no guarda.
 //! * Recarga en caliente: se vigila la fecha del `.dmap`; al cambiar se vuelve a leer y se rehacen las capas de datos
-//!   (entidades, luces, triggers, spawns, emisores, informe) sin tocar la cámara. LÍMITE: los modelos y la colisión de
-//!   mallas se suben a la GPU solo en la carga (el trait `Viewer` no entrega `&mut Renderer` a `update`), así que un
-//!   cambio de geometría exige reabrir el visor; el panel lo avisa.
+//!   y, con `reload` (que recibe el renderizador), los modelos, el terreno, las luces glTF y las mallas de colisión.
+//!   La cámara y la selección (por nombre) se conservan.
 //!
-//! Banderas (detrás del mapa): `--report F.txt`, `--tab mundo|datos|entidad|jugador|informe`, `--select NOMBRE`,
+//! Banderas (detrás del mapa): `--report F.txt`, `--tab mundo|datos|entidad|jugador|informe` (o su número desde 0), `--select NOMBRE`,
 //! `--hide capa,capa` (models terrain water fog sky light collision lights triggers spawns sound labels props),
 //! `--measure A,B`, `--player [NOMBRE|x,y,z]`, `--find-gaps [PASO]`.
-//! No hay selección por clic en la escena: el visor no recibe la cámara del shell (ver el informe de la pista).
+//! El jugador (cápsula) se mueve con las flechas relativas a la cámara (arriba = hacia donde mira) y salta con espacio;
+//! el espacio ya no mueve la cámara libre (E/Q suben y bajan; Ctrl también baja).
 
 #[path = "map_check.rs"]
 pub mod check;
+#[path = "map_pick.rs"]
+pub mod pick;
 
 use crate::camera::CameraKind;
 use crate::input::FrameInput;
-use crate::panel::{ListEvent, ListState, Panel};
+use crate::panel::{strip_accents, ListEvent, ListState, Panel};
 use crate::viewer::{Frame, Label3d, LoadCtx, Viewer};
 use check::{CheckInput, Gap, Issue, Sev};
 use collide::{CollisionWorld, Controller, InstancedColliders, TriMesh, TriSource};
@@ -33,7 +46,7 @@ use render::debug_draw::{DebugDraw, BLUE, GRAY, GREEN, RED, WHITE, YELLOW};
 use render::map::MapScene;
 use render::{Instance, Light, Renderer};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 use world::math::Vec3 as MV;
 use world::{Entity, Kind, Shape, World};
 
@@ -44,6 +57,8 @@ const LAYER_NAMES: [&str; 13] = ["models", "terrain", "water", "fog", "sky", "li
 /// Tope de triángulos dibujados como aristas por cada tipo de colisión.
 /// Caracteres que caben en una línea del panel.
 const DIM_W: usize = 17;
+/// Filas visibles de la lista de entidades.
+const ROWS: usize = 10;
 const WIRE_CAP: usize = 3000;
 const CYAN: [f32; 4] = [0.2, 0.9, 0.95, 1.0];
 const ORANGE: [f32; 4] = [1.0, 0.55, 0.1, 1.0];
@@ -167,6 +182,10 @@ pub struct MapViewer {
     col_models: usize,
     has_gamedata: bool,
     reloads: u32,
+    /// El mapa cambió en disco y falta rehacer la geometría (lo hace `reload`, que tiene el renderizador).
+    geom_dirty: bool,
+    cam_hint: Option<(render::Camera, (u32, u32))>,
+    cam_req: Option<crate::camera::CameraRequest>,
     reload_msg: String,
     lights_from_world: bool,
     d: Derived,
@@ -186,6 +205,22 @@ pub struct MapViewer {
     gap_step: f32,
     issues: Vec<Issue>,
     issue_list: ListState,
+    /// Clic pendiente de resolver: (x, y, píxeles arrastrados). Se resuelve al soltar el botón.
+    press: Option<(f32, f32, f32)>,
+    /// Texto del buscador de la lista de entidades y los índices de `d.items` que lo cumplen.
+    filter: String,
+    shown: Vec<usize>,
+    /// Paso (m) de los botones de mover y grados de los de girar.
+    edit_step: f32,
+    rot_step: f32,
+    /// Cambios deshacibles: (índice de entidad, posición, rotación) anteriores.
+    undo: Vec<(usize, MV, world::math::Quat)>,
+    /// Hay cambios sin guardar en memoria.
+    edited: bool,
+    /// Por qué no se puede guardar (calculado al leer el fichero); `None` = se puede.
+    save_block: Option<String>,
+    save_msg: String,
+    spawn_i: usize,
 }
 
 fn entity_mat(w: &World, e: &Entity, scene: Option<&MapScene>) -> Mat4 {
@@ -340,12 +375,16 @@ impl MapViewer {
         let mut v = MapViewer::default();
         v.layers = Layers::default();
         v.gap_step = 2.0;
+        v.edit_step = 0.5;
+        v.rot_step = 15.0;
         v.path = path.to_path_buf();
         v.base = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         v.world = World::parse(&src).map_err(|e| e.to_string())?;
         v.mtime = std::fs::metadata(path).and_then(|x| x.modified()).ok();
+        v.save_block = Self::save_blocker(&src);
         v.d = derive(&v.world, None, true);
+        v.refilter();
         v.refresh_bounds();
         v.revalidate();
         Ok(v)
@@ -421,15 +460,19 @@ impl MapViewer {
         };
         match World::parse(&src) {
             Ok(w) => {
-                let sel = self.selected.and_then(|i| self.d.items.get(i)).map(|i| i.name.clone());
+                let sel = self.selected_name();
                 self.world = w;
+                self.save_block = Self::save_blocker(&src);
+                self.undo.clear();
+                self.edited = false;
                 self.lights_from_world = true;
                 self.d = derive(&self.world, self.scene.as_ref(), true);
-                self.selected = sel.and_then(|n| self.d.items.iter().position(|i| i.name == n));
+                self.reselect(sel);
                 self.refresh_bounds();
                 self.revalidate();
                 self.reloads += 1;
-                self.reload_msg = format!("recargado ({} veces); la geometria sigue siendo la de la carga", self.reloads);
+                self.geom_dirty = true;
+                self.reload_msg = format!("recargado ({} veces); geometria pendiente", self.reloads);
                 true
             }
             Err(e) => {
@@ -439,15 +482,276 @@ impl MapViewer {
         }
     }
 
+    /// Rehace todo lo que depende de la GPU y de la colisión (modelos, terreno, luces glTF, mallas de colisión) desde `self.world`.
+    fn build_geometry(&mut self, ctx: &mut LoadCtx) {
+        self.static_lines.clear();
+        self.inst_lines.clear();
+        let scene = render::map::load_map(ctx.renderer, &mut ctx.assets, &self.world, &self.base);
+        // colisión como en la app: estáticos + modelos instanciados
+        let cp: Vec<MV> = scene.col_positions.iter().map(|p| MV::new(p[0], p[1], p[2])).collect();
+        let statics = TriMesh::new(&cp, &scene.col_indices);
+        let mut inst = InstancedColliders::new();
+        let models: Vec<usize> = scene
+            .col_models
+            .iter()
+            .map(|(p, i)| {
+                let p: Vec<MV> = p.iter().map(|x| MV::new(x[0], x[1], x[2])).collect();
+                inst.add_model(&p, i)
+            })
+            .collect();
+        for ci in &scene.col_instances {
+            let _ = inst.add_instance(models[ci.model], ci.to_world, ci.id);
+        }
+        let n_static = statics.len();
+        wire_edges((0..n_static).map(|i| statics.triangle(i).map(g)), n_static, WIRE_CAP, &mut self.static_lines);
+        let n_inst: usize = scene.col_instances.iter().map(|c| scene.col_models[c.model].1.len() / 3).sum();
+        let stride = (n_inst / WIRE_CAP).max(1);
+        let mut k = 0usize;
+        for ci in &scene.col_instances {
+            let x = Mat4::from_cols_array_2d(&ci.to_world);
+            let (p, idx) = &scene.col_models[ci.model];
+            for t in idx.chunks_exact(3) {
+                if k % stride == 0 {
+                    let q = |i: u32| x.transform_point3(Vec3::from(p[i as usize]));
+                    let (a, b, c) = (q(t[0]), q(t[1]), q(t[2]));
+                    self.inst_lines.extend([(a, b), (b, c), (c, a)]);
+                }
+                k += 1;
+            }
+        }
+        self.col_tris = n_static + n_inst;
+        self.col_models = scene.col_models.len();
+        self.col = Some(CollisionWorld::new(statics, inst));
+        println!("mapa '{}': {} instancias, {} triángulos de colisión estáticos + {} instancias de colisión, {} luces, {} spawns, {} triggers", scene.name, scene.instances.len(), n_static, scene.col_instances.len(), scene.lights.len(), scene.spawns.len(), scene.triggers.len());
+        self.d = derive(&self.world, Some(&scene), self.lights_from_world);
+        self.scene = Some(scene);
+    }
+
     fn select_name(&mut self, n: &str) -> bool {
         match self.d.items.iter().position(|i| i.name == n) {
             Some(i) => {
-                self.selected = Some(i);
-                self.list.selected = i;
+                self.select_item(i);
                 true
             }
             None => false,
         }
+    }
+
+    /// Si cambió el número de elementos desde el último filtrado (recarga), rehace la lista visible.
+    fn refilter_if_stale(&mut self) {
+        if self.shown.iter().any(|&i| i >= self.d.items.len()) || (self.filter.is_empty() && self.shown.len() != self.d.items.len()) {
+            self.refilter();
+        }
+    }
+
+    fn selected_name(&self) -> Option<String> {
+        self.selected.and_then(|i| self.d.items.get(i)).map(|i| i.name.clone())
+    }
+
+    /// Tras rehacer `d`: vuelve a seleccionar por nombre (si ya no existe, se pierde la selección).
+    fn reselect(&mut self, name: Option<String>) {
+        self.selected = name.and_then(|n| self.d.items.iter().position(|i| i.name == n));
+        self.refilter();
+        if let Some(p) = self.selected.and_then(|s| self.shown.iter().position(|x| *x == s)) {
+            self.list.selected = p;
+        }
+    }
+
+    /// Recalcula los elementos visibles de la lista según el buscador (sin mayúsculas ni acentos).
+    fn refilter(&mut self) {
+        let f = strip_accents(&self.filter).to_lowercase();
+        let f = f.trim();
+        self.shown = (0..self.d.items.len())
+            .filter(|&i| {
+                let it = &self.d.items[i];
+                f.is_empty() || strip_accents(&format!("{} {}", it.tag, it.name)).to_lowercase().contains(f)
+            })
+            .collect();
+    }
+
+    /// Selecciona el elemento `i` (índice de `d.items`); si el buscador lo ocultaba, lo vacía.
+    fn select_item(&mut self, i: usize) {
+        self.selected = Some(i);
+        self.refilter();
+        if !self.shown.contains(&i) {
+            self.filter.clear();
+            self.refilter();
+        }
+        if let Some(p) = self.shown.iter().position(|x| *x == i) {
+            self.list.selected = p;
+        }
+    }
+
+    /// Forma de selección del elemento `i`.
+    fn proxy_of(&self, i: usize) -> Option<pick::Proxy> {
+        use pick::Proxy;
+        let it = self.d.items.get(i)?;
+        let Some(e) = it.ent.and_then(|k| self.world.entities.get(k)) else {
+            return Some(Proxy::Sphere { c: it.pos + Vec3::Y * 0.5, r: 0.6 });
+        };
+        let (s, q, t) = entity_mat(&self.world, e, self.scene.as_ref()).to_scale_rotation_translation();
+        let sa = s.abs();
+        let smax = sa.max_element().max(0.1);
+        Some(match &e.kind {
+            Kind::Trigger { half, .. } => Proxy::Obb { c: t, rot: q, half: g(*half) * sa },
+            Kind::Light { .. } => Proxy::Sphere { c: t, r: 0.5 },
+            Kind::Spawn => Proxy::Sphere { c: t + Vec3::Y * 0.9, r: 0.9 },
+            Kind::Collider(Shape::Box(h)) => Proxy::Obb { c: t, rot: q, half: g(*h) * sa },
+            Kind::Collider(Shape::Sphere(r)) => Proxy::Sphere { c: t, r: r * smax },
+            Kind::Custom { tag } if tag == "proc:box" => {
+                let a: Vec<f32> = e.prop("args").unwrap_or("").split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
+                if a.len() == 3 && a.iter().all(|x| *x > 0.0) {
+                    Proxy::Obb { c: t, rot: q, half: Vec3::new(a[0], a[1], a[2]) * 0.5 * sa }
+                } else {
+                    Proxy::Sphere { c: t, r: 0.7 * smax }
+                }
+            }
+            Kind::Model { .. } => Proxy::Sphere { c: t + Vec3::Y * 0.8 * smax.min(3.0), r: 0.8 * smax },
+            _ => Proxy::Sphere { c: t, r: 0.6 * smax.max(1.0) },
+        })
+    }
+
+    /// Elemento bajo el píxel `px` según la última cámara conocida (ver el resumen del módulo para el criterio).
+    pub fn pick_at(&self, px: (f32, f32)) -> Option<usize> {
+        let (cam, size) = self.cam_hint?;
+        let (o, d) = pick::pixel_ray(&cam, size, px);
+        let mut best: [Option<(f32, usize)>; 2] = [None, None];
+        for i in 0..self.d.items.len() {
+            let Some(p) = self.proxy_of(i) else { continue };
+            let pad = pick::pixel_size(&cam, (p.center() - cam.eye).length(), size.1) * 8.0;
+            let Some(t) = p.inflate(pad).hit(o, d) else { continue };
+            let class = usize::from(self.d.items[i].tag == "custom");
+            if best[class].is_none_or(|(bt, _)| t < bt) {
+                best[class] = Some((t, i));
+            }
+        }
+        best[0].or(best[1]).map(|b| b.1)
+    }
+
+    /// Nombre de la entidad seleccionada (para pruebas y para quien use el visor como biblioteca).
+    pub fn selected_entity(&self) -> Option<String> {
+        self.selected_name()
+    }
+
+    /// Pide a la cámara que encuadre el elemento `i`, manteniendo el rumbo actual.
+    fn goto_item(&mut self, i: usize) {
+        let Some(p) = self.proxy_of(i) else { return };
+        let from = self.cam_hint.map_or(Vec3::new(0.0, 0.6, 1.0), |(c, _)| {
+            let f = c.target - c.eye;
+            Vec3::new(-f.x, 0.0, -f.z).normalize_or_zero() + Vec3::Y * 0.6
+        });
+        self.cam_req = Some(crate::camera::CameraRequest::look_at(p.center(), from, (p.radius() * 2.5).clamp(3.0, 60.0)));
+    }
+
+    /// Teletransporta la cámara al siguiente spawn (detrás de él, mirando hacia donde mira) y lo selecciona.
+    fn goto_spawn(&mut self) {
+        if self.d.spawns.is_empty() {
+            return;
+        }
+        let (n, p, yaw) = self.d.spawns[self.spawn_i % self.d.spawns.len()].clone();
+        self.spawn_i = (self.spawn_i + 1) % self.d.spawns.len();
+        let dir = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+        self.cam_req = Some(crate::camera::CameraRequest::look_at(p + Vec3::Y, -dir + Vec3::Y * 0.35, 5.0));
+        self.select_name(&n);
+    }
+
+    /// Entidad editable: la seleccionada, si existe en el .dmap y no tiene padre (con padre el transform es relativo).
+    fn editable(&self) -> Option<usize> {
+        let k = self.selected.and_then(|i| self.d.items.get(i))?.ent?;
+        self.world.entities.get(k)?.parent.is_none().then_some(k)
+    }
+
+    /// Aplica un cambio a la entidad `k` (con deshacer) y rehace lo derivado; la geometría se rehace en `reload`.
+    fn edit_entity(&mut self, k: usize, f: impl FnOnce(&mut Entity)) {
+        let e = &self.world.entities[k];
+        self.undo.push((k, e.pos, e.rot));
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        f(&mut self.world.entities[k]);
+        self.after_edit();
+    }
+
+    fn after_edit(&mut self) {
+        let sel = self.selected_name();
+        self.edited = true;
+        self.d = derive(&self.world, self.scene.as_ref(), self.lights_from_world);
+        self.reselect(sel);
+        self.refresh_bounds();
+        self.geom_dirty = true;
+        self.reload_msg = "editado; sin guardar".into();
+    }
+
+    /// Mueve la selección `amount` metros a lo largo de `axis` (ejes del mundo).
+    pub fn nudge(&mut self, axis: Vec3, amount: f32) -> bool {
+        let Some(k) = self.editable() else { return false };
+        self.edit_entity(k, |e| e.pos = e.pos + m(axis * amount));
+        true
+    }
+
+    /// Gira la selección `deg` grados alrededor de Y.
+    pub fn rotate_yaw(&mut self, deg: f32) -> bool {
+        let Some(k) = self.editable() else { return false };
+        self.edit_entity(k, |e| e.rot = (world::math::Quat::from_axis_angle(MV::Y, deg.to_radians()) * e.rot).normalize());
+        true
+    }
+
+    /// Deshace el último cambio.
+    pub fn undo_edit(&mut self) -> bool {
+        let Some((k, pos, rot)) = self.undo.pop() else { return false };
+        if let Some(e) = self.world.entities.get_mut(k) {
+            e.pos = pos;
+            e.rot = rot;
+        }
+        self.after_edit();
+        self.edited = !self.undo.is_empty();
+        true
+    }
+
+    /// Motivo por el que `src` no se puede reescribir con la forma canónica (`None` = sí se puede): comentarios (la forma
+    /// canónica los perdería) o una ida y vuelta `parse(display(w))` distinta.
+    fn save_blocker(src: &str) -> Option<String> {
+        if src.lines().any(|l| l.trim_start().starts_with('#')) {
+            return Some("el .dmap tiene comentarios (#) y la forma canonica los perderia".into());
+        }
+        match World::parse(src) {
+            Ok(w) => match World::parse(&w.to_string()) {
+                Ok(w2) if w2 == w => None,
+                _ => Some("la forma canonica no reproduce el mapa".into()),
+            },
+            Err(e) => Some(format!("no se puede leer el mapa: {e}")),
+        }
+    }
+
+    /// Guarda el mapa con la forma canónica de `world`, dejando antes `NOMBRE.dmap.bak`. Se niega si
+    /// [`MapViewer::save_blocker`] lo impide o si el fichero cambió en disco desde la última lectura.
+    pub fn save(&mut self) -> Result<(), String> {
+        if let Some(b) = &self.save_block {
+            return Err(format!("no se guarda: {b}"));
+        }
+        let now = std::fs::metadata(&self.path).and_then(|x| x.modified()).ok();
+        if now != self.mtime {
+            return Err("no se guarda: el fichero cambio en disco; espere a la recarga".into());
+        }
+        let text = self.world.to_string();
+        if World::parse(&text).ok().as_ref() != Some(&self.world) {
+            return Err("no se guarda: la forma canonica no reproduce el mapa".into());
+        }
+        let with = |suffix: &str| {
+            let mut o = self.path.clone().into_os_string();
+            o.push(suffix);
+            PathBuf::from(o)
+        };
+        std::fs::copy(&self.path, with(".bak")).map_err(|e| format!("copia .bak: {e}"))?;
+        let tmp = with(".tmp");
+        std::fs::write(&tmp, &text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.mtime = std::fs::metadata(&self.path).and_then(|x| x.modified()).ok();
+        self.edited = false;
+        self.undo.clear();
+        self.save_block = Self::save_blocker(&text);
+        self.reload_msg = "guardado (copia .bak)".into();
+        Ok(())
     }
 
     fn sel_pos(&self) -> Option<Vec3> {
@@ -513,9 +817,7 @@ impl MapViewer {
                 }
             }
         }
-        if let Some(t) = cli.flag("--tab") {
-            self.tab = t.parse::<usize>().ok().or_else(|| TABS.iter().position(|x| x.eq_ignore_ascii_case(&t))).unwrap_or(0).min(TABS.len() - 1);
-        }
+        crate::viewer::apply_tab_flag(cli, &mut self.tab, &TABS, &TABS);
         if let Some(n) = cli.flag("--select") {
             if !self.select_name(&n) {
                 eprintln!("aviso: --select {n}: no hay entidad con ese nombre");
@@ -552,49 +854,36 @@ impl Viewer for MapViewer {
     fn bounds(&self) -> Option<(Vec3, Vec3)> {
         self.bounds
     }
+    fn initial_camera(&self) -> Option<crate::camera::CameraRequest> {
+        let fog = self.scene.as_ref().map(|s| s.env.fog_end).filter(|f| *f < 1e8);
+        crate::camera::default_map_camera(self.bounds, fog)
+    }
+    fn camera_hint(&mut self, cam: &render::Camera, size: (u32, u32)) {
+        self.cam_hint = Some((*cam, size));
+    }
+    fn take_camera_request(&mut self) -> Option<crate::camera::CameraRequest> {
+        self.cam_req.take()
+    }
+    fn wants_reload(&self) -> bool {
+        self.geom_dirty
+    }
+    fn reload(&mut self, ctx: &mut LoadCtx) -> Result<(), String> {
+        if !std::mem::take(&mut self.geom_dirty) {
+            return Ok(());
+        }
+        let sel = self.selected_name();
+        self.build_geometry(ctx);
+        self.reselect(sel);
+        self.refresh_bounds();
+        self.revalidate();
+        self.reload_msg = if self.edited { "geometria rehecha (cambios sin guardar)".into() } else { format!("recargado ({} veces) con geometria y colision", self.reloads) };
+        Ok(())
+    }
 
     fn load(&mut self, ctx: &mut LoadCtx, path: &Path) -> Result<(), String> {
         let mut v = MapViewer::open_data(path)?;
         v.has_gamedata = ctx.cli.gamedata.is_some();
-        let scene = render::map::load_map(ctx.renderer, &mut ctx.assets, &v.world, &v.base);
-        // colisión como en la app: estáticos + modelos instanciados
-        let cp: Vec<MV> = scene.col_positions.iter().map(|p| MV::new(p[0], p[1], p[2])).collect();
-        let statics = TriMesh::new(&cp, &scene.col_indices);
-        let mut inst = InstancedColliders::new();
-        let models: Vec<usize> = scene
-            .col_models
-            .iter()
-            .map(|(p, i)| {
-                let p: Vec<MV> = p.iter().map(|x| MV::new(x[0], x[1], x[2])).collect();
-                inst.add_model(&p, i)
-            })
-            .collect();
-        for ci in &scene.col_instances {
-            let _ = inst.add_instance(models[ci.model], ci.to_world, ci.id);
-        }
-        let n_static = statics.len();
-        wire_edges((0..n_static).map(|i| statics.triangle(i).map(g)), n_static, WIRE_CAP, &mut v.static_lines);
-        let n_inst: usize = scene.col_instances.iter().map(|c| scene.col_models[c.model].1.len() / 3).sum();
-        let stride = (n_inst / WIRE_CAP).max(1);
-        let mut k = 0usize;
-        for ci in &scene.col_instances {
-            let x = Mat4::from_cols_array_2d(&ci.to_world);
-            let (p, idx) = &scene.col_models[ci.model];
-            for t in idx.chunks_exact(3) {
-                if k % stride == 0 {
-                    let q = |i: u32| x.transform_point3(Vec3::from(p[i as usize]));
-                    let (a, b, c) = (q(t[0]), q(t[1]), q(t[2]));
-                    v.inst_lines.extend([(a, b), (b, c), (c, a)]);
-                }
-                k += 1;
-            }
-        }
-        v.col_tris = n_static + n_inst;
-        v.col_models = scene.col_models.len();
-        v.col = Some(CollisionWorld::new(statics, inst));
-        println!("mapa '{}': {} instancias, {} triángulos de colisión estáticos + {} instancias de colisión, {} luces, {} spawns, {} triggers", scene.name, scene.instances.len(), n_static, scene.col_instances.len(), scene.lights.len(), scene.spawns.len(), scene.triggers.len());
-        v.d = derive(&v.world, Some(&scene), false);
-        v.scene = Some(scene);
+        v.build_geometry(ctx);
         v.refresh_bounds();
         v.revalidate();
         v.apply_flags(ctx);
@@ -613,10 +902,35 @@ impl Viewer for MapViewer {
             self.poll = 0.0;
             self.check_reload();
         }
+        // clic sin arrastre (más de 4 px es mirar alrededor) = seleccionar; se resuelve al soltar
+        if input.clicked && !input.over_panel {
+            self.press = Some((input.cursor.0, input.cursor.1, 0.0));
+        }
+        if let Some(p) = &mut self.press {
+            p.2 += input.mouse_delta.0.hypot(input.mouse_delta.1);
+            if !input.left {
+                let (x, y, moved) = *p;
+                self.press = None;
+                if moved < 4.0 {
+                    if let Some(i) = self.pick_at((x, y)) {
+                        self.select_item(i);
+                        self.tab = 2;
+                    }
+                }
+            }
+        }
         let low = self.bounds.map_or(-100.0, |b| b.0.y) - 30.0;
         let Some(pl) = &mut self.player else { return };
         let ax = |p: &str, n: &str| input.held(p) as i32 as f32 - input.held(n) as i32 as f32;
-        let mv = MV::new(ax("right", "left") * 4.0, 0.0, ax("down", "up") * 4.0);
+        // arriba = hacia donde mira la cámara (en el plano), izquierda/derecha = su costado
+        let fwd = self.cam_hint.map_or(-Vec3::Z, |(c, _)| {
+            let f = c.target - c.eye;
+            Vec3::new(f.x, 0.0, f.z).normalize_or_zero()
+        });
+        let fwd = if fwd == Vec3::ZERO { -Vec3::Z } else { fwd };
+        let right = fwd.cross(Vec3::Y);
+        let dir = (fwd * ax("up", "down") + right * ax("right", "left")).clamp_length_max(1.0) * 4.0;
+        let mv = MV::new(dir.x, 0.0, dir.z);
         let empty;
         let mesh = match &self.col {
             Some(c) => c,
@@ -744,6 +1058,20 @@ impl Viewer for MapViewer {
             dbg.cross(it.pos, 0.6, WHITE);
             dbg.circle(it.pos, Vec3::Y, 0.8, 24, WHITE);
             label(it.pos + Vec3::Y * 1.0, format!("> {}", it.name), WHITE);
+            if let Some(px) = self.proxy_of(self.selected.unwrap_or(0)) {
+                match px {
+                    pick::Proxy::Sphere { c, r } => dbg.sphere(c, r, 24, WHITE),
+                    pick::Proxy::Obb { .. } => px.edges().into_iter().for_each(|(a, b)| dbg.line(a, b, WHITE)),
+                }
+            }
+            if self.editable().is_some() {
+                // gizmo: ejes del mundo (X rojo, Y verde, Z azul) y anillo de giro en Y; tamaño ~12 % de la distancia
+                let len = self.cam_hint.map_or(1.5, |(c, _)| ((c.eye - it.pos).length() * 0.12).clamp(0.8, 30.0));
+                for (ax, col) in [(Vec3::X, RED), (Vec3::Y, GREEN), (Vec3::Z, BLUE)] {
+                    dbg.arrow(it.pos, it.pos + ax * len, col);
+                }
+                dbg.circle(it.pos, Vec3::Y, len * 0.7, 32, ORANGE);
+            }
         }
         if let (Some(a), Some(b)) = (self.a, self.b) {
             dbg.line(a, b, YELLOW);
@@ -820,11 +1148,33 @@ impl Viewer for MapViewer {
                 p.dim_label(&format!("{} spawns {} emisores", self.d.spawns.len(), self.d.emitters.len()));
             }
             2 => {
-                let names: Vec<String> = self.d.items.iter().map(|i| trunc(&format!("{} {}", i.tag, i.name), 20)).collect();
-                if p.list(&names, &mut self.list, 4) != ListEvent::None {
-                    self.selected = Some(self.list.selected).filter(|i| *i < names.len());
+                if p.text_field("Buscar", &mut self.filter) {
+                    self.refilter();
+                }
+                self.refilter_if_stale();
+                let names: Vec<String> = self.shown.iter().filter_map(|&i| self.d.items.get(i)).map(|i| trunc(&format!("{} {}", i.tag, i.name), 20)).collect();
+                // la lista guarda la posición dentro de lo visible; `selected` es el índice en `d.items`
+                if let Some(pos) = self.selected.and_then(|s| self.shown.iter().position(|x| *x == s)) {
+                    self.list.selected = pos;
+                }
+                let ev = p.list(&names, &mut self.list, ROWS);
+                if ev != ListEvent::None {
+                    if let Some(&i) = self.shown.get(self.list.selected) {
+                        self.selected = Some(i);
+                        if ev == ListEvent::Activated {
+                            self.goto_item(i);
+                        }
+                    }
+                }
+                if names.is_empty() {
+                    p.dim_label("Sin coincidencias");
                 }
                 if let Some(it) = self.selected.and_then(|i| self.d.items.get(i)).cloned() {
+                    if p.button("Camara aqui") {
+                        if let Some(i) = self.selected {
+                            self.goto_item(i);
+                        }
+                    }
                     if p.button("Marcar A") {
                         self.a = Some(it.pos);
                     }
@@ -836,6 +1186,9 @@ impl Viewer for MapViewer {
                         self.tab = 3;
                     }
                 }
+                if p.button("Spawn siguiente") {
+                    self.goto_spawn();
+                }
                 if let (Some(a), Some(b)) = (self.a, self.b) {
                     let d = b - a;
                     p.label(&format!("A-B: {:.2} m", d.length()));
@@ -846,9 +1199,51 @@ impl Viewer for MapViewer {
                     self.b = None;
                 }
                 if let Some(it) = self.selected.and_then(|i| self.d.items.get(i)) {
-                    for l in describe(&self.world, it).iter().flat_map(|l| wrap(l, DIM_W).into_iter().take(2)).take(11) {
+                    for l in describe(&self.world, it).iter().flat_map(|l| wrap(l, DIM_W).into_iter().take(2)).take(14) {
                         p.dim_label(&l);
                     }
+                }
+                p.separator();
+                if self.editable().is_some() {
+                    p.label("Editar (gizmo)");
+                    p.slider("Paso (m)", &mut self.edit_step, 0.05, 5.0);
+                    p.slider("Giro (grados)", &mut self.rot_step, 1.0, 90.0);
+                    let (st, rs) = (self.edit_step, self.rot_step);
+                    for (name, ax) in [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)] {
+                        if p.button(&format!("Mover +{name}")) {
+                            self.nudge(ax, st);
+                        }
+                        if p.button(&format!("Mover -{name}")) {
+                            self.nudge(ax, -st);
+                        }
+                    }
+                    if p.button("Girar +") {
+                        self.rotate_yaw(rs);
+                    }
+                    if p.button("Girar -") {
+                        self.rotate_yaw(-rs);
+                    }
+                } else if self.selected.is_some() {
+                    p.dim_label("No editable (padre o nodo glTF)");
+                }
+                if !self.undo.is_empty() && p.button("Deshacer") {
+                    self.undo_edit();
+                }
+                if self.edited {
+                    p.label("Cambios sin guardar");
+                    if let Some(b) = self.save_block.clone() {
+                        for c in wrap(&format!("No se puede guardar: {b}"), DIM_W).into_iter().take(6) {
+                            p.dim_label(&c);
+                        }
+                    } else if p.button("Guardar .dmap") {
+                        self.save_msg = match self.save() {
+                            Ok(()) => "guardado".into(),
+                            Err(e) => e,
+                        };
+                    }
+                }
+                for c in wrap(&self.save_msg, DIM_W).into_iter().take(4) {
+                    p.dim_label(&c);
                 }
             }
             3 => {
@@ -922,13 +1317,13 @@ impl Viewer for MapViewer {
                 }
             }
         }
-        let _ = Duration::ZERO;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use std::fs;
 
     fn tmp(name: &str) -> PathBuf {
@@ -1038,5 +1433,168 @@ mod tests {
             assert!(l.slot(n).is_some(), "{n}");
         }
         assert!(l.slot("zzz").is_none());
+    }
+
+    const INTER: &str = "dmap 1\nname inter\nsky 0.5 0.6 0.8\n\nentity suelo custom proc:box\n  pos 0 -1 0\n  prop args 24 1 24 0.4 0.5 0.4\n\nentity inicio spawn\n  pos 0 0 0\n\nentity farol light point\n  pos 3 3 0\n  color 1 0.8 0.5\n  intensity 6\n  radius 9\n\nentity zona trigger\n  pos -4 1 0\n  half 1.5 1 1.5\n  event abrir\n\nentity hijo spawn\n  parent inicio\n  pos 1 0 0\n";
+
+    fn cam() -> render::Camera {
+        render::Camera { eye: Vec3::new(0.0, 6.0, 12.0), target: Vec3::ZERO, near: 0.1, far: 500.0, fov_y: 60f32.to_radians() }
+    }
+    fn px(p: Vec3) -> (f32, f32) {
+        let q = cam().view_proj(800.0 / 600.0).project_point3(p);
+        ((q.x + 1.0) * 0.5 * 800.0, (1.0 - q.y) * 0.5 * 600.0)
+    }
+    fn click(v: &mut MapViewer, at: (f32, f32)) {
+        let mut i = FrameInput::default();
+        i.clicked = true;
+        i.cursor = at;
+        v.update(1.0 / 60.0, &i);
+    }
+    fn inter(tag: &str, src: &str) -> (PathBuf, MapViewer) {
+        let f = tmp(tag).join("m.dmap");
+        fs::write(&f, src).unwrap();
+        let mut v = MapViewer::open_data(&f).unwrap();
+        v.camera_hint(&cam(), (800, 600));
+        (f, v)
+    }
+
+    #[test]
+    fn el_clic_selecciona_lo_mas_cercano_y_un_suelo_no_tapa_lo_que_hay_encima() {
+        let (_, mut v) = inter("clic", INTER);
+        assert_eq!(v.selected_entity(), None);
+        click(&mut v, px(Vec3::new(3.0, 3.0, 0.0)));
+        assert_eq!(v.selected_entity().as_deref(), Some("farol"));
+        assert_eq!(v.tab, 2, "salta a la pestana Entidad");
+        click(&mut v, px(Vec3::new(-4.0, 1.0, 0.0)));
+        assert_eq!(v.selected_entity().as_deref(), Some("zona"));
+        // el spawn esta sobre el suelo (caja 24x1x24): gana el spawn
+        click(&mut v, px(Vec3::new(0.0, 0.9, 0.0)));
+        assert_eq!(v.selected_entity().as_deref(), Some("inicio"));
+        // sin nada bajo el cursor se conserva la seleccion; sobre el suelo vacio se elige el suelo
+        click(&mut v, (5.0, 5.0));
+        assert_eq!(v.selected_entity().as_deref(), Some("inicio"));
+        click(&mut v, px(Vec3::new(8.0, -0.5, 5.0)));
+        assert_eq!(v.selected_entity().as_deref(), Some("suelo"));
+        // arrastrar (mirar alrededor) no selecciona
+        let mut i = FrameInput::default();
+        i.clicked = true;
+        i.left = true;
+        i.cursor = px(Vec3::new(3.0, 3.0, 0.0));
+        i.mouse_delta = (30.0, 0.0);
+        v.update(0.016, &i);
+        i.clicked = false;
+        i.left = false;
+        i.mouse_delta = (0.0, 0.0);
+        v.update(0.016, &i);
+        assert_eq!(v.selected_entity().as_deref(), Some("suelo"));
+        // sobre el panel no se selecciona
+        let mut i = FrameInput::default();
+        i.clicked = true;
+        i.over_panel = true;
+        i.cursor = px(Vec3::new(3.0, 3.0, 0.0));
+        v.update(0.016, &i);
+        assert_eq!(v.selected_entity().as_deref(), Some("suelo"));
+    }
+
+    #[test]
+    fn teletransporte_a_entidad_y_a_spawns_con_encuadre() {
+        let (_, mut v) = inter("goto", INTER);
+        v.select_name("zona");
+        let i = v.selected.unwrap();
+        v.goto_item(i);
+        let r = v.take_camera_request().unwrap();
+        assert!(v.take_camera_request().is_none(), "la peticion se consume");
+        assert!(r.pos.distance(Vec3::new(-4.0, 1.0, 0.0)) >= 3.0, "con encuadre, no encima: {r:?}");
+        v.goto_spawn();
+        assert_eq!(v.selected_entity().as_deref(), Some("inicio"));
+        assert!(v.take_camera_request().is_some());
+        v.goto_spawn();
+        assert_eq!(v.selected_entity().as_deref(), Some("hijo"));
+        v.goto_spawn();
+        assert_eq!(v.selected_entity().as_deref(), Some("inicio"), "vuelve al primero");
+    }
+
+    #[test]
+    fn el_buscador_filtra_y_seleccionar_lo_oculto_lo_muestra() {
+        let (_, mut v) = inter("buscar", INTER);
+        v.filter = "SUELO".into();
+        v.refilter();
+        assert_eq!(v.shown.len(), 1);
+        v.select_name("farol");
+        assert!(v.filter.is_empty() && v.shown.len() == v.d.items.len());
+    }
+
+    #[test]
+    fn mover_girar_deshacer_y_guardar_sin_comentarios() {
+        let (f, mut v) = inter("editar", INTER);
+        v.select_name("farol");
+        assert!(v.nudge(Vec3::X, 2.0));
+        assert!((v.d.items.iter().find(|i| i.name == "farol").unwrap().pos.x - 5.0).abs() < 1e-5);
+        assert!(v.rotate_yaw(90.0));
+        assert!(v.undo_edit());
+        assert!(v.undo_edit());
+        assert!(!v.undo_edit());
+        assert!(!v.edited);
+        assert!(v.nudge(Vec3::Y, 1.0) && v.rotate_yaw(90.0));
+        // con padre no se edita
+        v.select_name("hijo");
+        assert!(!v.nudge(Vec3::X, 1.0));
+        v.save().unwrap();
+        let w = World::parse(&fs::read_to_string(&f).unwrap()).unwrap();
+        let e = w.entity("farol").unwrap();
+        assert!((e.pos.y - 4.0).abs() < 1e-5 && (e.pos.x - 3.0).abs() < 1e-5);
+        assert!(e.rot.y.abs() > 0.5, "girado: {:?}", e.rot);
+        assert!(f.with_extension("dmap.bak").exists());
+        assert_eq!(World::parse(&fs::read_to_string(f.with_extension("dmap.bak")).unwrap()).unwrap().entity("farol").unwrap().pos.y, 3.0);
+        assert!(!v.edited);
+    }
+
+    #[test]
+    fn con_comentarios_no_se_guarda_y_el_fichero_queda_intacto() {
+        let src = format!("# nota importante\n{INTER}");
+        let (f, mut v) = inter("comentarios", &src);
+        v.select_name("farol");
+        assert!(v.nudge(Vec3::X, 1.0));
+        let e = v.save().unwrap_err();
+        assert!(e.contains("comentarios"), "{e}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), src);
+        assert!(!f.with_extension("dmap.bak").exists());
+    }
+
+    #[test]
+    fn la_recarga_conserva_la_seleccion_por_nombre() {
+        let (f, mut v) = inter("recarga_sel", INTER);
+        v.select_name("zona");
+        fs::write(&f, INTER.replace("pos -4 1 0", "pos -9 1 2")).unwrap();
+        fs::File::options().write(true).open(&f).unwrap().set_modified(SystemTime::now() + Duration::from_secs(9)).unwrap();
+        assert!(v.check_reload());
+        assert_eq!(v.selected_entity().as_deref(), Some("zona"));
+        assert_eq!(v.d.items[v.selected.unwrap()].pos.x, -9.0);
+    }
+
+    #[test]
+    fn el_jugador_se_mueve_relativo_a_la_camara_y_el_espacio_solo_salta() {
+        let (_, mut v) = inter("rel", INTER);
+        v.drop_player(Vec3::new(0.0, 0.0, 0.0));
+        // la cámara mira hacia +X: «arriba» avanza por +X
+        let c = render::Camera { eye: Vec3::new(-10.0, 3.0, 0.0), target: Vec3::new(0.0, 0.0, 0.0), ..cam() };
+        v.camera_hint(&c, (800, 600));
+        let p0 = v.player_pos().unwrap();
+        let mut i = FrameInput::default();
+        i.set_held("up", true);
+        for _ in 0..30 {
+            v.update(1.0 / 60.0, &i);
+        }
+        let d = v.player_pos().unwrap() - p0;
+        assert!(d.x > 1.0 && d.z.abs() < 0.2, "{d:?}");
+        // «derecha» con esa cámara es +Z
+        let mut j = FrameInput::default();
+        j.set_held("right", true);
+        let p1 = v.player_pos().unwrap();
+        for _ in 0..30 {
+            v.update(1.0 / 60.0, &j);
+        }
+        let d = v.player_pos().unwrap() - p1;
+        assert!(d.z > 1.0 && d.x.abs() < 0.2, "{d:?}");
     }
 }

@@ -10,6 +10,8 @@
 //! * `drag@1=30,0`: arrastrar con el botón izquierdo (dx,dy en píxeles) en ese instante; `pan@1=30,0` con el derecho.
 //! * `wheel@1=3`: girar la rueda 3 pasos (negativo = alejar).
 //! * `click@1=40,60`: mover el cursor a esos píxeles y pulsar el botón izquierdo (para el panel).
+//! * `type@1=hola`: teclear ese texto (campos de texto del panel); `backspace@1`, `delete@1`, `home@1`, `end@1` y `escape@1`
+//!   son pulsaciones sueltas de edición (el texto no puede llevar `;`).
 
 use std::collections::HashSet;
 
@@ -30,6 +32,8 @@ pub struct FrameInput {
     pub clicked: bool,
     /// El cursor está sobre el panel lateral (la cámara ignora ratón y rueda).
     pub over_panel: bool,
+    /// Caracteres tecleados en este fotograma (para los campos de texto).
+    pub typed: Vec<char>,
 }
 
 impl FrameInput {
@@ -46,8 +50,13 @@ impl FrameInput {
     pub fn was_pressed(&self, k: &str) -> bool {
         self.pressed.iter().any(|p| p == k)
     }
-    /// Olvida lo de un solo fotograma (pulsaciones, delta, rueda, clic).
+    /// Copia sin teclas mantenidas ni pulsaciones (para la cámara mientras se edita un texto); conserva el ratón.
+    pub fn without_keys(&self) -> FrameInput {
+        FrameInput { keys: HashSet::new(), pressed: Vec::new(), typed: Vec::new(), ..self.clone() }
+    }
+    /// Olvida lo de un solo fotograma (pulsaciones, delta, rueda, clic, texto tecleado).
     pub fn end_frame(&mut self) {
+        self.typed.clear();
         self.pressed.clear();
         self.mouse_delta = (0.0, 0.0);
         self.wheel = 0.0;
@@ -57,7 +66,7 @@ impl FrameInput {
 
 const HOLD: [&str; 14] = ["w", "a", "s", "d", "q", "e", "shift", "ctrl", "space", "up", "down", "left", "right", "enter"];
 const HOLD_X: [&str; 1] = ["x"];
-const PRESS: [&str; 5] = ["f", "tab", "f3", "g", "escape"];
+const PRESS: [&str; 12] = ["f", "tab", "f3", "g", "escape", "backspace", "delete", "home", "end", "z", "y", "n"];
 
 /// Una orden del guion.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +76,7 @@ pub enum Event {
     Drag { t: f32, dx: f32, dy: f32, button: u8 },
     Wheel { t: f32, n: f32 },
     Click { t: f32, x: f32, y: f32 },
+    Type { t: f32, text: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -88,6 +98,10 @@ impl Script {
             let key = key.trim().to_lowercase();
             let k = key.as_str();
             let ev = match k {
+                "type" => {
+                    let (t, v) = rest.split_once('=').ok_or(format!("`{cmd}`: use type@t=texto"))?;
+                    Event::Type { t: num(t)?, text: v.to_string() }
+                }
                 "drag" | "pan" | "wheel" | "click" => {
                     let (t, v) = rest.split_once('=').ok_or(format!("`{cmd}`: use {k}@t=valor"))?;
                     let t = num(t)?;
@@ -126,7 +140,7 @@ impl Script {
         }
         self.0.iter().map(|e| match e {
             Event::Hold { t1, .. } => *t1,
-            Event::Press { t, .. } | Event::Drag { t, .. } | Event::Wheel { t, .. } | Event::Click { t, .. } => *t,
+            Event::Press { t, .. } | Event::Drag { t, .. } | Event::Wheel { t, .. } | Event::Click { t, .. } | Event::Type { t, .. } => *t,
         }).fold(0.0, f32::max) + 0.1
     }
 
@@ -149,6 +163,7 @@ impl Script {
                     inp.cursor = (*x, *y);
                     inp.clicked = true;
                 }
+                Event::Type { t: tt, text } if inside(*tt) => inp.typed.extend(text.chars()),
                 _ => {}
             }
         }
@@ -166,6 +181,19 @@ mod tests {
         assert!(matches!(s.0[2], Event::Drag { button: 0, .. }));
         assert!(matches!(s.0[3], Event::Drag { button: 1, .. }));
         assert!((s.duration() - 5.1).abs() < 1e-5);
+    }
+    #[test]
+    fn teclear_y_editar() {
+        let s = Script::parse("type@0.5=hola mundo; backspace@1;end@1.2").unwrap();
+        assert_eq!(s.0[0], Event::Type { t: 0.5, text: "hola mundo".into() });
+        let mut i = FrameInput::default();
+        s.apply(0.45, 0.1, &mut i);
+        assert_eq!(i.typed.iter().collect::<String>(), "hola mundo");
+        let c = i.without_keys();
+        assert!(c.typed.is_empty());
+        i.end_frame();
+        assert!(i.typed.is_empty());
+        assert!(Script::parse("type@1").is_err());
     }
     #[test]
     fn errores_claros() {

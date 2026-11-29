@@ -136,6 +136,45 @@ impl FreeCam {
     }
 }
 
+/// Petición de cámara de un visor: posición del ojo y ángulos de la cámara libre (`yaw` 0 mira hacia -Z, `pitch` positivo
+/// mira hacia arriba). Sirve para fijar la cámara inicial y para teletransportarla durante la sesión.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraRequest {
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+/// Radio (en unidades del mundo) a partir del cual un mapa con niebla se considera «grande».
+pub const LARGE_MAP_RADIUS: f32 = 60.0;
+
+impl CameraRequest {
+    /// Mira a `target` desde `dist` metros, colocándose en la dirección `from` (desde el objetivo hacia el ojo; se normaliza).
+    pub fn look_at(target: Vec3, from: Vec3, dist: f32) -> CameraRequest {
+        let d = from.normalize_or_zero();
+        let d = if d == Vec3::ZERO { Vec3::Z } else { d };
+        let f = -d;
+        CameraRequest { pos: target + d * dist, yaw: f.x.atan2(-f.z), pitch: f.y.clamp(-1.0, 1.0).asin() }
+    }
+    /// Vista general «desde arriba y atrás»: mira hacia -Z con la cabeza inclinada 35 grados, a la distancia que
+    /// encuadra la esfera del AABB pero sin pasar de `max_dist` (con niebla, más lejos todo sería niebla).
+    pub fn overview(min: Vec3, max: Vec3, fov_y: f32, max_dist: f32) -> CameraRequest {
+        let (c, r) = aabb_sphere(min, max);
+        let pitch = -35f32.to_radians();
+        let fwd = Vec3::new(0.0, pitch.sin(), -pitch.cos());
+        CameraRequest { pos: c - fwd * frame_distance(r, fov_y).min(max_dist), yaw: 0.0, pitch }
+    }
+}
+
+/// Cámara inicial por defecto de un mapa: con niebla (`fog_far` = distancia a la que es total) y radio mayor que
+/// [`LARGE_MAP_RADIUS`] se encuadra desde arriba y atrás, a lo sumo a 0,5 veces la distancia de niebla total (a ras de
+/// suelo la niebla lo taparía casi todo); en los demás casos `None` (la libre normal).
+pub fn default_map_camera(bounds: Option<(Vec3, Vec3)>, fog_far: Option<f32>) -> Option<CameraRequest> {
+    let (lo, hi) = bounds?;
+    let far = fog_far?;
+    (aabb_sphere(lo, hi).1 > LARGE_MAP_RADIUS).then(|| CameraRequest::overview(lo, hi, FOV_Y, (far * 0.5).max(10.0)))
+}
+
 /// Qué cámara está activa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CameraKind {
@@ -175,6 +214,14 @@ impl CameraRig {
             }
         }
     }
+    /// Coloca la cámara según una petición de un visor. La órbita conserva su distancia y pasa a mirar en esa dirección.
+    pub fn apply_request(&mut self, req: CameraRequest) {
+        self.free.pos = req.pos;
+        self.free.yaw = req.yaw;
+        self.free.pitch = req.pitch.clamp(-MAX_PITCH, MAX_PITCH);
+        let cam = self.free.camera();
+        self.orbit = Orbit::from_camera(&Camera { target: cam.eye + (cam.target - cam.eye) * self.orbit.dist, ..cam });
+    }
     /// Encuadra el AABB con la cámara activa (tecla F).
     pub fn frame(&mut self, min: Vec3, max: Vec3) {
         self.orbit.frame(min, max);
@@ -209,7 +256,7 @@ impl CameraRig {
                     self.free.scroll_speed(inp.wheel);
                 }
                 let ax = |p: &str, n: &str| inp.held(p) as i32 as f32 - inp.held(n) as i32 as f32;
-                self.free.step(dt, ax("w", "s"), ax("d", "a"), ax("e", "q") + ax("space", "ctrl"), inp.held("shift"));
+                self.free.step(dt, ax("w", "s"), ax("d", "a"), ax("e", "q") - inp.held("ctrl") as i32 as f32, inp.held("shift"));
             }
         }
     }
@@ -313,5 +360,43 @@ mod tests {
         let mut c = FreeCam::default();
         c.frame(min, max);
         assert_visible(&c.camera(), 1.5, &corners(min, max));
+    }
+    #[test]
+    fn mapa_grande_con_niebla_se_encuadra_desde_arriba_y_atras() {
+        let b = Some((Vec3::new(-300.0, 0.0, -300.0), Vec3::new(300.0, 40.0, 300.0)));
+        let r = default_map_camera(b, Some(400.0)).expect("grande y con niebla");
+        assert!(r.pos.y > 40.0 && r.pos.z > 100.0, "{:?}", r.pos);
+        assert!((r.pos - Vec3::new(0.0, 20.0, 0.0)).length() <= 200.0 + 1e-3, "no pasa de 0,5 x niebla total");
+        assert!(r.pitch < 0.0 && r.yaw == 0.0);
+        let mut rig = CameraRig::new(CameraKind::Free);
+        rig.apply_request(r);
+        let cam = rig.camera();
+        let (c, _) = aabb_sphere(b.unwrap().0, b.unwrap().1);
+        let to_c = (c - cam.eye).normalize();
+        assert!(to_c.dot((cam.target - cam.eye).normalize()) > 0.999, "el centro del mapa queda en el eje de la cámara");
+        assert!(default_map_camera(b, None).is_none(), "sin niebla se queda a ras de suelo");
+        assert!(default_map_camera(Some((Vec3::splat(-5.0), Vec3::splat(5.0))), Some(50.0)).is_none(), "un mapa pequeño no cambia");
+        assert!(default_map_camera(None, Some(50.0)).is_none());
+    }
+    #[test]
+    fn mirar_a_un_punto() {
+        let t = Vec3::new(10.0, 2.0, -3.0);
+        let r = CameraRequest::look_at(t, Vec3::new(1.0, 1.0, 1.0), 8.0);
+        let mut c = FreeCam::default();
+        c.pos = r.pos;
+        c.yaw = r.yaw;
+        c.pitch = r.pitch;
+        assert!((r.pos - t).length() - 8.0 < 1e-4);
+        assert!(c.forward().dot((t - r.pos).normalize()) > 0.9999);
+    }
+    #[test]
+    fn la_peticion_mueve_las_dos_camaras() {
+        let mut rig = CameraRig::new(CameraKind::Orbit);
+        let req = CameraRequest { pos: Vec3::new(3.0, 4.0, 5.0), yaw: 0.5, pitch: -0.3 };
+        rig.apply_request(req);
+        assert!((rig.orbit.eye() - req.pos).length() < 1e-3, "la órbita queda con el ojo en la posición pedida");
+        rig.toggle();
+        assert!((rig.free.pos - req.pos).length() < 1e-3);
+        assert!((rig.free.yaw - 0.5).abs() < 1e-3 && (rig.free.pitch + 0.3).abs() < 1e-3);
     }
 }

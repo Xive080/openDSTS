@@ -1,4 +1,6 @@
-//! Visor y depurador de guiones `.ev` (lectura y depuración; la edición gráfica queda como pendiente).
+//! Visor, depurador y editor gráfico de guiones `.ev`. La edición vive en [`editor`] (lógica sin ventana: texto con
+//! deshacer, guardado atómico con `.bak`, conflictos de disco y disposición lateral `.ev.layout`) y en `ops`
+//! (interacción: arrastrar nodos, aristas, lista de líneas, atajos y `--edit`); sexta pestaña `editar`.
 //!
 //! El visor ocupa el panel lateral (widgets) y, a su derecha, una zona principal dibujada con el crate `ui` (la escena 3D
 //! queda tapada: aquí no hay nada que ver en 3D). Cinco pestañas:
@@ -16,13 +18,17 @@
 //! Recarga en caliente: se vigila la fecha del fichero (`events::Watcher`); si el nuevo texto no parsea se conserva el
 //! guion anterior y se muestra el error con su línea.
 //!
-//! Banderas (detrás del fichero, para capturas y pruebas sin ratón): `--tab fuente|grafo|depurar|estado|disparos`,
+//! Banderas (detrás del fichero, para capturas y pruebas sin ratón): `--tab fuente|grafo|depurar|estado|disparos` (o su número desde 0),
 //! `--select EVENTO`, `--set clave=valor,...`, `--item id=n,...`, `--break L1,L2`, `--debug [EVENTO]`, `--steps N`,
 //! `--run`, `--answer N`, `--trigger tipo:nombre` y `--slots DIR` (por defecto un directorio temporal).
 #[path = "events_dbg.rs"]
 pub mod dbg;
+#[path = "events_edit.rs"]
+pub mod editor;
 #[path = "events_graph.rs"]
 pub mod graph;
+#[path = "events_ops.rs"]
+mod ops;
 #[path = "events_hl.rs"]
 pub mod hl;
 
@@ -40,9 +46,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use ui::{Rect, Ui};
 
-const TABS: [&str; 5] = ["Txt", "Graf", "Dbg", "Est", "Trg"];
+const TABS: [&str; 6] = ["Txt", "Graf", "Dbg", "Est", "Trg", "Edit"];
 /// Nombres completos de las pestañas (para `--tab`).
-const TAB_NAMES: [&str; 5] = ["fuente", "grafo", "depurar", "estado", "disparos"];
+const TAB_NAMES: [&str; 6] = ["fuente", "grafo", "depurar", "estado", "disparos", "editar"];
 /// Máximo de caracteres que caben en una línea del panel (fuente bitmap de respaldo; con TTF caben más).
 const FIT: usize = 17;
 
@@ -94,6 +100,7 @@ struct Pointer {
     cursor: (f32, f32),
     clicked: bool,
     left: bool,
+    ctrl: bool,
     wheel: f32,
     delta: (f32, f32),
 }
@@ -140,6 +147,30 @@ pub struct EventsViewer {
     enqueue_reactions: bool,
     status: String,
     slots_dir: PathBuf,
+    // editor
+    ed: editor::Editor,
+    layout: editor::Layout,
+    rev: u64,
+    cmd_sel: usize,
+    cmd_text: String,
+    cmd_ctx: String,
+    cmd_err: Option<String>,
+    cmd_warn: Vec<String>,
+    val_key: Option<(u64, String, String)>,
+    cmd_list: ListState,
+    tmpl_list: ListState,
+    when_list: ListState,
+    when_kind: usize,
+    when_name: String,
+    new_name: String,
+    rename_buf: String,
+    rename_for: String,
+    confirm_del: Option<String>,
+    sel_edge: Option<(String, String, graph::EdgeKind)>,
+    drag: Option<ops::Drag>,
+    edge_call: bool,
+    live_run: bool,
+    prev_save: bool,
 }
 
 impl EventsViewer {
@@ -163,7 +194,7 @@ impl EventsViewer {
                 }
                 self.script = Some(Rc::new(sc));
                 self.parse_err = None;
-                self.view = None;
+                self.apply_layout();
                 self.ev_list.selected = self.ev_list.selected.min(self.graph.nodes.iter().filter(|n| !n.ghost).count().saturating_sub(1));
             }
             Err(e) => {
@@ -396,12 +427,24 @@ impl EventsViewer {
                 self.with_ctx(|d, sc, ctx| d.step(sc, ctx));
             }
         }
-        if let Some(t) = cli.flag("--tab") {
-            let t = t.to_lowercase();
-            if let Some(i) = TAB_NAMES.iter().position(|x| *x == t) {
-                self.tab = i;
+        if let Some(ops) = cli.flag("--edit") {
+            for op in ops.split('|').map(str::trim).filter(|o| !o.is_empty()) {
+                if let Err(e) = self.apply_edit_op(op) {
+                    eprintln!("aviso: --edit {op}: {e}");
+                    self.status = e;
+                }
             }
         }
+        if let Some(n) = cli.flag("--cmd-sel").and_then(|s| s.parse::<usize>().ok()) {
+            self.cmd_ctx = self.sel_event().unwrap_or_default();
+            self.cmd_sel = n;
+            self.load_cmd();
+        }
+        if let Some(t) = cli.flag("--cmd-text") {
+            self.cmd_ctx = self.sel_event().unwrap_or_default();
+            self.cmd_text = t;
+        }
+        crate::viewer::apply_tab_flag(cli, &mut self.tab, &TAB_NAMES, &TABS);
     }
 
     // ------------------------------------------------------------------ dibujo
@@ -446,7 +489,7 @@ impl EventsViewer {
 
     fn draw_source(&mut self, ui: &mut Ui, area: Rect) {
         ui.fill_rect(area, BG);
-        let title = format!("{}   ({} líneas, {} eventos, {} avisos/errores)   {}", self.path.display(), self.src.len(), self.events().len(), self.issues.len(), self.status);
+        let title = format!("{}{}   ({} líneas, {} eventos, {} avisos/errores)   {}", if self.ed.dirty() { "* " } else { "" }, self.path.display(), self.src.len(), self.events().len(), self.issues.len(), self.status);
         Self::text(ui, area.x + 10.0, area.y + 6.0, &title, 16.0, [0.7, 0.75, 0.85, 1.0], Some(area.w - 20.0));
         let foot = if self.tab == 2 { 168.0 } else { 96.0 };
         let top = area.y + 32.0;
@@ -472,6 +515,9 @@ impl EventsViewer {
             }
             if self.parse_err.as_ref().is_some_and(|e| e.line == ln) {
                 ui.fill_rect(row, [0.6, 0.05, 0.05, 0.7]);
+            }
+            if self.ed.changed.iter().any(|r| r.contains(&ln)) {
+                ui.fill_rect(row, [0.15, 0.5, 0.25, 0.28]);
             }
             if self.sel_line == ln {
                 ui.fill_rect(row, [0.3, 0.4, 0.6, 0.35]);
@@ -502,6 +548,12 @@ impl EventsViewer {
         if let Some(e) = &self.parse_err {
             Self::text(ui, area.x + 10.0, y, &format!("ERROR DE LECTURA {e} (se conserva el guion anterior)"), 16.0, [1.0, 0.4, 0.4, 1.0], Some(area.w - 20.0));
             y += 22.0;
+        }
+        if self.tab == 5 {
+            if let Some(e) = &self.cmd_err {
+                Self::text(ui, area.x + 10.0, y, &format!("EDITOR: comando no valido: {e}"), 16.0, [1.0, 0.45, 0.45, 1.0], Some(area.w - 20.0));
+                y += 22.0;
+            }
         }
         for is in self.issues.iter().filter(|x| x.line == self.sel_line).take(2) {
             Self::text(ui, area.x + 10.0, y, &is.to_string(), 16.0, if is.error { [1.0, 0.5, 0.5, 1.0] } else { [1.0, 0.8, 0.4, 1.0] }, Some(area.w - 20.0));
@@ -615,31 +667,26 @@ impl EventsViewer {
     fn draw_graph(&mut self, ui: &mut Ui, area: Rect) {
         ui.fill_rect(area, BG);
         let m = self.mouse_units(ui);
-        let over = area.contains(m.0, m.1);
-        let mut view = self.view.unwrap_or_else(|| graph::View::fit(&self.graph, area));
-        let s = ui.scale();
-        if over && self.ptr.left && !self.ptr.clicked {
-            view.pan.0 += self.ptr.delta.0 / s;
-            view.pan.1 += self.ptr.delta.1 / s;
-        }
-        if over && self.ptr.wheel != 0.0 {
-            let z = (view.zoom * 1.12f32.powf(self.ptr.wheel)).clamp(0.2, 2.5);
-            view.pan = (m.0 - (m.0 - view.pan.0) * z / view.zoom, m.1 - (m.1 - view.pan.1) * z / view.zoom);
-            view.zoom = z;
-        }
-        self.view = Some(view);
+        self.graph_input(area, m, ui.scale(), self.ptr.ctrl);
+        let view = self.view.unwrap_or_else(|| graph::View::fit(&self.graph, area));
         let sel = self.sel_event().and_then(|n| self.graph.index_of(&n));
         let running = self.dbg.stack.last().map(|f| f.0.clone());
-        let marks = graph::Marks { selected: sel, running: running.as_deref(), reacting: &self.reacting };
+        let marks = graph::Marks { edge: self.selected_edge_index(), selected: sel, running: running.as_deref(), reacting: &self.reacting };
         self.node_rects = graph::draw(ui, &self.graph, view, area, &marks);
-        if over && self.ptr.clicked {
-            if let Some(i) = self.node_rects.iter().position(|r| r.contains(m.0, m.1)) {
-                let name = self.graph.nodes[i].name.clone();
-                self.select_event(&name);
+        if let Some(ops::Drag::Connect { from, at }) = &self.drag {
+            if let Some(i) = self.graph.index_of(from) {
+                let c = graph::port_rect(self.node_rects[i]);
+                let p0 = (c.x + c.w / 2.0, c.y + c.h / 2.0);
+                let col = [1.0, 1.0, 1.0, 0.9];
+                graph::seg(ui, p0, (at.0, p0.1), 3.0, col);
+                graph::seg(ui, (at.0, p0.1), *at, 3.0, col);
+                if let Some(t) = self.node_rects.iter().enumerate().position(|(k, r)| !self.graph.nodes[k].ghost && r.contains(at.0, at.1)) {
+                    ui.rounded_rect(self.node_rects[t], 8.0, [1.0, 1.0, 1.0, 0.15], 3.0, [0.4, 1.0, 0.5, 1.0]);
+                }
             }
         }
         let (orph, broken, lp) = (self.graph.nodes.iter().filter(|n| n.orphan).count(), self.graph.edges.iter().filter(|e| e.broken).count(), self.graph.nodes.iter().filter(|n| n.loops).count());
-        let head = format!("{} eventos, {} aristas | huérfanos {orph} | saltos rotos {broken} | bucles sin espera {lp}   {}", self.graph.nodes.iter().filter(|n| !n.ghost).count(), self.graph.edges.len(), self.status);
+        let head = format!("{}{} eventos, {} aristas | huérfanos {orph} | saltos rotos {broken} | bucles sin espera {lp}   {}", if self.ed.dirty() { "* " } else { "" }, self.graph.nodes.iter().filter(|n| !n.ghost).count(), self.graph.edges.len(), self.status);
         ui.fill_rect(Rect::new(area.x, area.y, area.w, 28.0), [0.11, 0.12, 0.15, 1.0]);
         Self::text(ui, area.x + 10.0, area.y + 5.0, &head, 16.0, [0.8, 0.85, 0.95, 1.0], Some(area.w - 20.0));
         // leyenda
@@ -694,6 +741,7 @@ impl EventsViewer {
     }
 
     fn tab_source(&mut self, p: &mut Panel) {
+        self.file_bar(p);
         p.section(&format!("Eventos ({})", self.events().len()));
         self.event_list(p, 6);
         self.when_lines(p);
@@ -716,12 +764,14 @@ impl EventsViewer {
 
     fn tab_graph(&mut self, p: &mut Panel) {
         p.section("Eventos");
-        self.event_list(p, 8);
+        self.event_list(p, 5);
         self.when_lines(p);
         if p.btn("Encajar grafo") {
             self.view = None;
         }
         p.dim("Arrastrar/rueda: vista");
+        self.file_bar(p);
+        self.graph_ops(p);
         let sc = self.script.clone();
         if let (Some(sc), Some(sel)) = (sc, self.sel_event()) {
             let _ = sc;
@@ -925,7 +975,7 @@ impl Viewer for EventsViewer {
         let mut w = Watcher::new(path);
         let text = w.poll()?.unwrap_or_default();
         self.watcher = Some(w);
-        self.set_text(&text);
+        self.open_path(path, &text);
         if let Some(e) = &self.parse_err {
             // no se aborta: se muestra el error con su línea (útil para depurar el propio guion)
             eprintln!("aviso: {}: {e}", path.display());
@@ -940,16 +990,15 @@ impl Viewer for EventsViewer {
             self.poll_t = 0.0;
             if let Some(w) = &mut self.watcher {
                 match w.poll() {
-                    Ok(Some(t)) => {
-                        self.set_text(&t);
-                        self.status = if self.parse_err.is_some() { "recarga con error".into() } else { "guion recargado".into() };
-                    }
+                    Ok(Some(t)) => self.on_disk(t),
                     Ok(None) => {}
                     Err(e) => self.status = e,
                 }
             }
         }
-        self.ptr = Pointer { cursor: input.cursor, clicked: input.clicked, left: input.left, wheel: input.wheel, delta: input.mouse_delta };
+        self.ptr = Pointer { cursor: input.cursor, clicked: input.clicked, left: input.left, ctrl: input.held("ctrl"), wheel: input.wheel, delta: input.mouse_delta };
+        let was_save = self.prev_save;
+        self.prev_save = input.held("ctrl") && input.held("s");
         let now = [input.held("space"), input.held("a"), input.held("d")];
         let edge = |i: usize| now[i] && !self.prev_keys[i];
         if self.tab == 2 {
@@ -968,18 +1017,23 @@ impl Viewer for EventsViewer {
             }
         }
         self.prev_keys = now;
+        self.editor_keys(input);
+        if input.held("ctrl") && input.held("s") && !was_save {
+            self.save_file();
+        }
     }
     fn draw(&mut self, _r: &Renderer) -> Frame<'_> {
         Frame::empty()
     }
     fn panel(&mut self, p: &mut Panel) {
         p.tabs(&TABS, &mut self.tab);
-        p.dim(&format!("pestaña: {}", TAB_NAMES[self.tab.min(4)]));
+        p.dim(&format!("pestaña: {}", TAB_NAMES[self.tab.min(5)]));
         match self.tab {
             0 => self.tab_source(p),
             1 => self.tab_graph(p),
             2 => self.tab_debug(p),
             3 => self.tab_state(p),
+            5 => self.tab_edit(p),
             _ => self.tab_triggers(p),
         }
         // zona principal: se dibuja con el mismo `Ui` que el panel

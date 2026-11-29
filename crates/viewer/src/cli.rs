@@ -3,6 +3,7 @@
 //! Banderas (detrás del fichero): `--headless`, `--screenshot out.png`, `--size AxB`, `--script "..."` (ver [`crate::input`]),
 //! `--frames N` (fotogramas simulados antes de la captura; 2 si hay guion, o su duración a 60 Hz), `--no-panel`, `--no-grid`, `--no-axes`,
 //! `--ui-font fuente.ttf`, `--ui-theme tema.dtheme`, `--gamedata DIR`.
+//! `--ui-font` y `--gamedata` con ruta inexistente no son error: [`Cli::path_warnings`] da el aviso y el visor sigue.
 //! Sin `--headless` ni `--screenshot` abre una ventana.
 
 use crate::input::Script;
@@ -64,6 +65,18 @@ impl Cli {
             args: rest.to_vec(),
         })
     }
+    /// Avisos sobre rutas pedidas que no existen (`--ui-font`, `--gamedata` o `ENGINE_GAMEDATA`). No son errores: el visor
+    /// sigue con la fuente bitmap o sin datos de juego.
+    pub fn path_warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if let Some(f) = self.ui_font.as_ref().filter(|f| !f.exists()) {
+            w.push(format!("--ui-font {}: el fichero no existe; se usa la fuente bitmap (sin acentos)", f.display()));
+        }
+        if let Some(d) = self.gamedata.as_ref().filter(|d| !std::path::Path::new(d.as_str()).is_dir()) {
+            w.push(format!("--gamedata {d}: la carpeta no existe; se sigue sin datos de juego (lo que los necesite saldra vacio)"));
+        }
+        w
+    }
     /// Sin ventana: `--headless` o `--screenshot`.
     pub fn is_headless(&self) -> bool {
         self.headless || self.screenshot.is_some()
@@ -98,6 +111,16 @@ mod tests {
         let c = Cli::parse(&v("a.dmap")).unwrap();
         assert!(!c.is_headless() && c.size == (1280, 720) && c.frames.is_none());
         assert!(Cli::parse(&v("a.dmap --screenshot x.png")).unwrap().is_headless());
+    }
+    #[test]
+    fn avisos_de_rutas_inexistentes() {
+        let c = Cli::parse(&v("a.glb --ui-font /no/existe.ttf --gamedata /no/existe")).unwrap();
+        let w = c.path_warnings();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("--ui-font") && w[0].contains("no existe"));
+        assert!(w[1].contains("--gamedata") && w[1].contains("/no/existe"));
+        let ok = Cli::parse(&["a.glb".into(), "--gamedata".into(), std::env::temp_dir().display().to_string()]).unwrap();
+        assert!(ok.path_warnings().iter().all(|m| !m.contains("--gamedata")));
     }
     #[test]
     fn errores() {

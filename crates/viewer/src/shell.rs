@@ -8,7 +8,7 @@
 use crate::camera::{CameraKind, CameraRig};
 use crate::cli::Cli;
 use crate::input::FrameInput;
-use crate::panel::{Panel, PanelMouse, PanelState};
+use crate::panel::{Panel, PanelMouse, PanelState, TextEvent};
 use crate::viewer::{LoadCtx, Registry, Viewer};
 use glam::Vec3;
 use input::{Key, UiNav};
@@ -64,16 +64,26 @@ pub struct Shell {
     pub fps: f32,
     pub file: String,
     frame_req: bool,
+    cli: Cli,
+}
+
+/// Datos de juego según `--gamedata`/`ENGINE_GAMEDATA`: vacíos si no se pidió o la carpeta no existe (el aviso lo da
+/// [`Cli::path_warnings`]).
+fn make_assets(cli: &Cli) -> Result<Assets, String> {
+    match &cli.gamedata {
+        Some(d) if Path::new(d).is_dir() => Assets::open_gamedata(d).map_err(|e| format!("--gamedata {d}: {e}")),
+        _ => Ok(Assets::empty()),
+    }
 }
 
 impl Shell {
     /// Crea el visor del fichero, lo carga y coloca la cámara.
     pub fn open(cli: &Cli, reg: &Registry, r: &mut Renderer) -> Result<Shell, String> {
         let mut viewer = reg.create(&cli.file)?;
-        let assets = match &cli.gamedata {
-            Some(d) => Assets::open_gamedata(d).map_err(|e| format!("--gamedata {d}: {e}"))?,
-            None => Assets::empty(),
-        };
+        for w in cli.path_warnings() {
+            eprintln!("aviso: {w}");
+        }
+        let assets = make_assets(cli)?;
         viewer.load(&mut LoadCtx { renderer: r, assets, cli }, &cli.file).map_err(|e| format!("{}: {e}", cli.file.display()))?;
         let mut theme = match &cli.ui_theme {
             Some(p) => Theme::load(p)?,
@@ -86,7 +96,7 @@ impl Shell {
         for w in warns {
             eprintln!("aviso: {w}");
         }
-        if let Some(f) = &cli.ui_font {
+        if let Some(f) = cli.ui_font.as_ref().filter(|f| f.exists()) {
             if let Err(e) = ui.fonts.load(f) {
                 eprintln!("aviso: --ui-font: {e}");
             }
@@ -95,10 +105,13 @@ impl Shell {
         if let Some((lo, hi)) = viewer.bounds() {
             rig.frame(lo, hi);
         }
+        if let Some(req) = viewer.initial_camera() {
+            rig.apply_request(req);
+        }
         Ok(Shell {
             viewer, rig, ui, pstate: PanelState::default(), nav: UiNav::new(), ui_input: input::Input::new(),
             show_panel: cli.panel, show_grid: cli.grid, show_axes: cli.axes, show_inspector: false,
-            overlay: Overlay::new(), fps: 0.0, file: cli.file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), frame_req: false,
+            overlay: Overlay::new(), fps: 0.0, file: cli.file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), frame_req: false, cli: cli.clone(),
         })
     }
 
@@ -116,23 +129,48 @@ impl Shell {
             self.ui_input.set_key(key, inp.held(name));
         }
         let actions = if self.show_panel { self.nav.update(&self.ui_input, dt) } else { Vec::new() };
-        for k in inp.pressed.clone() {
-            match k.as_str() {
-                "tab" => self.rig.toggle(),
-                "f" => self.frame_req = true,
-                "g" => self.show_grid = !self.show_grid,
-                "f3" => self.show_inspector = !self.show_inspector,
-                _ => {}
+        // con un campo de texto en edición, el teclado es del campo: ni atajos ni cámara ni visor ven teclas
+        let editing = self.show_panel && self.pstate.is_editing();
+        if !editing {
+            for k in inp.pressed.clone() {
+                match k.as_str() {
+                    "tab" => self.rig.toggle(),
+                    "f" => self.frame_req = true,
+                    "g" => self.show_grid = !self.show_grid,
+                    "f3" => self.show_inspector = !self.show_inspector,
+                    _ => {}
+                }
             }
         }
         if std::mem::take(&mut self.frame_req) {
             self.frame_view();
         }
-        self.rig.update(dt, inp, size.1);
-        self.viewer.update(dt, inp);
+        let keys_off = inp.without_keys();
+        let vin = if editing { &keys_off } else { &*inp };
+        self.rig.update(dt, vin, size.1);
+        self.viewer.camera_hint(&self.rig.camera(), size);
+        self.viewer.update(dt, vin);
+        if let Some(req) = self.viewer.take_camera_request() {
+            self.rig.apply_request(req);
+        }
         if self.show_panel {
             let mouse = PanelMouse { pos: inp.cursor, clicked: inp.clicked, held: inp.left };
+            let mut text: Vec<TextEvent> = inp.typed.iter().map(|c| TextEvent::Char(*c)).collect();
+            for k in &inp.pressed {
+                match k.as_str() {
+                    "backspace" => text.push(TextEvent::Backspace),
+                    "delete" => text.push(TextEvent::Delete),
+                    "home" => text.push(TextEvent::Home),
+                    "end" => text.push(TextEvent::End),
+                    "escape" => text.push(TextEvent::Escape),
+                    _ => {}
+                }
+            }
             let mut p = Panel::begin(&mut self.ui, &mut self.pstate, &actions, mouse);
+            if inp.over_panel {
+                p.wheel(inp.wheel);
+            }
+            p.text_events(text);
             p.title(&format!("{} - {}", self.viewer.name(), self.file));
             p.section("Vista");
             let cam = if self.rig.kind == CameraKind::Orbit { "orbital" } else { "libre" };
@@ -149,9 +187,24 @@ impl Shell {
         }
     }
 
+    /// Si el visor lo pide (`wants_reload`), le da el renderizador para rehacer modelos y colisión. Los bucles con
+    /// renderizador lo llaman tras cada [`Shell::step`]. Un fallo se avisa por stderr y no detiene el visor.
+    pub fn pump_reload(&mut self, r: &mut Renderer) -> bool {
+        if !self.viewer.wants_reload() {
+            return false;
+        }
+        let cli = self.cli.clone();
+        let res = make_assets(&cli).and_then(|assets| self.viewer.reload(&mut LoadCtx { renderer: r, assets, cli: &cli }));
+        if let Err(e) = res {
+            eprintln!("aviso: recarga: {e}");
+        }
+        true
+    }
+
     /// Compone el fotograma y llama a `f(renderer, instancias, entorno, cámara, extras)` para pintarlo.
     pub fn render<R>(&mut self, r: &mut Renderer, (w, h): (u32, u32), f: impl FnOnce(&Renderer, &[Instance], &Env, &Camera, &Extras) -> R) -> R {
         let cam = self.rig.camera();
+        self.viewer.camera_hint(&cam, (w, h));
         let bounds = self.viewer.bounds();
         let focus = bounds.map_or(Vec3::ZERO, |(lo, hi)| (lo + hi) * 0.5);
         let frame = self.viewer.draw(r);
@@ -203,6 +256,11 @@ pub fn frames_for(cli: &Cli) -> u32 {
 
 /// Corre los fotogramas del guion (`frames_for`) sobre `sh` con la entrada simulada de `--script`.
 pub fn simulate(cli: &Cli, sh: &mut Shell) {
+    simulate_with(cli, sh, None);
+}
+
+/// Como [`simulate`] pero, con renderizador, atiende las recargas en caliente del visor tras cada fotograma.
+pub fn simulate_with(cli: &Cli, sh: &mut Shell, mut r: Option<&mut Renderer>) {
     let size = cli.size;
     let dt = 1.0 / 60.0;
     let mut inp = FrameInput::default();
@@ -213,6 +271,9 @@ pub fn simulate(cli: &Cli, sh: &mut Shell) {
         inp.middle = false;
         cli.script.apply(f as f32 * dt, dt, &mut inp);
         sh.step(dt, &mut inp, size);
+        if let Some(r) = r.as_deref_mut() {
+            sh.pump_reload(r);
+        }
         inp.end_frame();
     }
 }
@@ -223,7 +284,7 @@ pub fn run_headless(cli: &Cli, reg: &Registry) -> Result<(), String> {
     println!("GPU: {}", r.adapter_name);
     let mut sh = Shell::open(cli, reg, &mut r)?;
     let size = cli.size;
-    simulate(cli, &mut sh);
+    simulate_with(cli, &mut sh, Some(&mut r));
     println!("visor `{}`: cámara {:?}, panel {}, rejilla {}, ejes {}", sh.viewer.name(), sh.rig.kind, sh.show_panel, sh.show_grid, sh.show_axes);
     if let Some(out) = &cli.screenshot {
         let t = Instant::now();
@@ -241,7 +302,6 @@ fn key_names(code: KeyCode) -> (Option<&'static str>, Option<&'static str>) {
     match code {
         KeyCode::KeyW => (Some("w"), None),
         KeyCode::KeyA => (Some("a"), None),
-        KeyCode::KeyS => (Some("s"), None),
         KeyCode::KeyD => (Some("d"), None),
         KeyCode::KeyQ => (Some("q"), None),
         KeyCode::KeyE => (Some("e"), None),
@@ -256,10 +316,23 @@ fn key_names(code: KeyCode) -> (Option<&'static str>, Option<&'static str>) {
         KeyCode::Enter | KeyCode::NumpadEnter => (Some("enter"), None),
         KeyCode::KeyF => (None, Some("f")),
         KeyCode::KeyG => (None, Some("g")),
+        KeyCode::KeyZ => (None, Some("z")),
+        KeyCode::KeyY => (None, Some("y")),
+        KeyCode::KeyN => (None, Some("n")),
+        KeyCode::KeyS => (Some("s"), None),
         KeyCode::Tab => (None, Some("tab")),
         KeyCode::F3 => (None, Some("f3")),
+        KeyCode::Backspace => (None, Some("backspace")),
+        KeyCode::Delete => (None, Some("delete")),
+        KeyCode::Home => (None, Some("home")),
+        KeyCode::End => (None, Some("end")),
         _ => (None, None),
     }
+}
+
+/// Teclas de edición que se repiten al mantenerlas.
+fn k_rep(code: KeyCode) -> bool {
+    matches!(code, KeyCode::Backspace | KeyCode::Delete)
 }
 
 struct WinState {
@@ -306,6 +379,7 @@ impl WinState {
         self.sh.ui_input.poll();
         let size = (self.cfg_surf.width, self.cfg_surf.height);
         self.sh.step(dt, &mut self.inp, size);
+        self.sh.pump_reload(&mut self.r);
         self.inp.end_frame();
         let (surface, presenter) = (&self.surface, &self.presenter);
         let ok = self.sh.render(&mut self.r, size, |r, i, e, c, x| r.render_to_surface(surface, presenter, i, e, c, size.0, size.1, x));
@@ -347,13 +421,22 @@ impl ApplicationHandler for App<'_> {
                 let down = event.state == ElementState::Pressed;
                 let PhysicalKey::Code(code) = event.physical_key else { return };
                 if code == KeyCode::Escape && down {
+                    if st.sh.pstate.is_editing() {
+                        st.inp.pressed.push("escape".to_string());
+                        return;
+                    }
                     return el.exit();
+                }
+                if down && st.sh.pstate.is_editing() {
+                    if let Some(t) = &event.text {
+                        st.inp.typed.extend(t.chars().filter(|c| !c.is_control()));
+                    }
                 }
                 let (held, press) = key_names(code);
                 if let Some(k) = held {
                     st.inp.set_held(k, down);
                 }
-                if let (Some(k), true, false) = (press, down, event.repeat) {
+                if let (Some(k), true, true) = (press, down, !event.repeat || k_rep(code)) {
                     st.inp.pressed.push(k.to_string());
                 }
             }
@@ -432,6 +515,11 @@ mod tests {
         assert_eq!(frames_for(&c), 66);
         assert_eq!(frames_for(&Cli::parse(&["a.glb".into()]).unwrap()), 2);
         assert_eq!(frames_for(&Cli::parse(&["a.glb".into(), "--frames".into(), "7".into()]).unwrap()), 7);
+    }
+    #[test]
+    fn teclas_de_edicion() {
+        assert_eq!(key_names(KeyCode::Backspace).1, Some("backspace"));
+        assert!(k_rep(KeyCode::Delete) && !k_rep(KeyCode::KeyF));
     }
     #[test]
     fn teclas_de_ventana() {

@@ -255,6 +255,7 @@ impl ModelViewer {
                 return Err(format!("--clip {c}: el modelo solo tiene {} clips", self.docs[0].scene.animations.len()));
             }
         }
+        crate::viewer::apply_tab_flag(cli, &mut self.tab, &TABS, &TABS);
         if let Some(t) = cli.flag("--time") {
             self.time = t.parse().map_err(|_| format!("--time {t}: número inválido"))?;
             self.playing = false;
@@ -591,6 +592,9 @@ impl ModelViewer {
     }
 }
 
+/// Pestañas del panel (`--tab` acepta nombre o número desde 0).
+const TABS: [&str; 5] = ["Datos", "Anim", "Vista", "Stats", "A/B"];
+
 impl Viewer for ModelViewer {
     fn name(&self) -> &'static str {
         "model"
@@ -681,7 +685,7 @@ impl Viewer for ModelViewer {
         Frame { instances, lights: Vec::new(), env: self.env(), debug, labels }
     }
     fn panel(&mut self, p: &mut Panel) {
-        p.tabs(&["Datos", "Anim", "Vista", "Stats", "A/B"], &mut self.tab);
+        p.tabs(&TABS, &mut self.tab);
         if self.docs.is_empty() {
             return;
         }

@@ -4,7 +4,8 @@
 //! * [`camera`]: cámara orbital y libre, encuadre por AABB (funciones puras).
 //! * [`input`]: entrada de un fotograma y guion `--script` (teclas, ratón, rueda, clic).
 //! * [`panel`]: panel lateral de modo inmediato sobre el crate `ui` (pestañas, casillas, deslizadores, listas, botones).
-//! * [`viewer`]: trait [`viewer::Viewer`], [`viewer::Frame`] y registro por extensión.
+//! * [`viewer`]: trait [`viewer::Viewer`] (cámara inicial, `camera_hint`, peticiones de cámara, recarga con renderizador),
+//!   [`viewer::Frame`], registro por extensión y `--tab` por nombre o número.
 //! * [`shell`]: estado común (cámara + panel + rejilla/ejes + inspector F3) y bucles headless y de ventana.
 //! * [`model`], [`map`], [`events`]: visores concretos (`model` cuelga `model::pose`, `model::stats` y `model::synth`, ficheros `model_*.rs`).
 //!
