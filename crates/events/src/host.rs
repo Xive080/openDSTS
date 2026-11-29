@@ -33,6 +33,17 @@ pub trait EventHost {
     fn failed(&mut self, _event: &str, _line: usize, _msg: &str) {}
 }
 
+/// Un anfitrión en caja es un anfitrión (permite envolverlo, p. ej. con el de audio).
+impl EventHost for Box<dyn EventHost> {
+    fn say(&mut self, id: u64, who: &str, text: &str) -> Reply { (**self).say(id, who, text) }
+    fn choice(&mut self, id: u64, prompt: &str, options: &[String]) -> Reply { (**self).choice(id, prompt, options) }
+    fn command(&mut self, id: u64, name: &str, args: &[String]) -> Reply { (**self).command(id, name, args) }
+    fn poll_answers(&mut self) -> Vec<(u64, Answer)> { (**self).poll_answers() }
+    fn begin(&mut self, event: &str) { (**self).begin(event) }
+    fn end(&mut self, event: &str) { (**self).end(event) }
+    fn failed(&mut self, event: &str, line: usize, msg: &str) { (**self).failed(event, line, msg) }
+}
+
 /// Avanza `dt` y atiende las solicitudes contra `host`, repitiendo con `dt = 0` mientras
 /// el anfitrión responda en el acto. Devuelve `Err` si una respuesta no es válida o el
 /// anfitrión no deja de responder (más de 256 rondas).

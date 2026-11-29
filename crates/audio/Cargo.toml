@@ -1,0 +1,21 @@
+[package]
+name = "audio"
+edition.workspace = true
+version.workspace = true
+description = "Motor de audio agnostico: mezclador por buses, voces, audio 3D, WAV y backends testeables sin dispositivo"
+
+[dependencies]
+state = { path = "../state" }
+events = { path = "../events" }
+lewton = { version = "0.10", optional = true }
+
+# Backend de dispositivo (feature NO por defecto): cpal 0.15 (Apache-2.0), acceso multiplataforma a la salida de
+# audio. En Linux arrastra alsa-sys, que exige pkg-config y las cabeceras de ALSA (alsa-lib); por eso no es por defecto.
+cpal = { version = "0.15", optional = true }
+
+[features]
+default = []
+# Decodificacion OGG Vorbis (lewton, Rust puro, MIT/Apache-2.0).
+ogg = ["dep:lewton"]
+# Salida a un dispositivo real con cpal. Necesita pkg-config y alsa-lib de desarrollo en Linux.
+device = ["dep:cpal"]

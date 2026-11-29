@@ -1,0 +1,16 @@
+# Guion de ejemplo del motor de audio: sonidos sintéticos generados por código (ver synth_demo.rs).
+# Comandos: play SONIDO [BUS] [VOL] | music ID [FUNDIDO] | stop_music [FUNDIDO] | volume BUS N [FUNDIDO]
+event demo
+  music tema 0.5
+  wait 1
+  play bip
+  wait 0.5
+  play bip effects 0.5
+  wait 1
+  volume music 0.3 0.5
+  play campana voices
+  wait 2
+  volume music 1 0.5
+  wait 1
+  stop_music 1
+  wait 1.5
