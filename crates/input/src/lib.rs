@@ -3,6 +3,9 @@
 
 use std::collections::HashSet;
 
+pub mod remap;
+pub use remap::{ActionDef, ActionMap, BindOutcome, Capture, CaptureState, Device, PadAxis, PadButton, Source};
+
 /// Teclas que el motor entiende (independiente del sistema de ventanas).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -21,6 +24,20 @@ pub enum Key {
     Backspace,
     /// Cancelar de la interfaz (la aplicacion puede reservar Escape para salir).
     X,
+    Q,
+    R,
+    F,
+    C,
+    V,
+    Z,
+    Tab,
+    Escape,
+    Ctrl,
+    Alt,
+    N1,
+    N2,
+    N3,
+    N4,
 }
 
 /// Acciones abstractas de la interfaz (menus, dialogos, pantallas). Se obtienen con [`UiNav`].
@@ -118,6 +135,8 @@ pub struct Input {
     pub look_speed: f32,
     keys: HashSet<Key>,
     pad: Pad,
+    pad_buttons: HashSet<PadButton>,
+    pad_axes: [f32; 4],
     #[cfg(feature = "gamepad")]
     gilrs: Option<gilrs::Gilrs>,
 }
@@ -138,6 +157,8 @@ impl Input {
             look_speed: 2.6,
             keys: HashSet::new(),
             pad: Pad::default(),
+            pad_buttons: HashSet::new(),
+            pad_axes: [0.0; 4],
             #[cfg(feature = "gamepad")]
             gilrs: gilrs::Gilrs::new().ok(),
         }
@@ -149,6 +170,60 @@ impl Input {
         } else {
             self.keys.remove(&k);
         }
+    }
+
+    /// Fija un boton del mando por su nombre generico (backends y pruebas; `poll` lo hace con gilrs).
+    pub fn set_pad_button(&mut self, b: PadButton, down: bool) {
+        if down {
+            self.pad_buttons.insert(b);
+        } else {
+            self.pad_buttons.remove(&b);
+        }
+    }
+
+    /// Fija un eje del mando (-1..1; los gatillos 0..1).
+    pub fn set_pad_axis(&mut self, a: PadAxis, v: f32) {
+        self.pad_axes[a.index()] = v.clamp(-1.0, 1.0);
+    }
+
+    /// Valor 0..1 de una fuente: tecla/boton = 0 o 1; eje = magnitud en su sentido (con zona muerta del eje).
+    pub fn source_value(&self, s: Source) -> f32 {
+        match s {
+            Source::Key(k) => self.keys.contains(&k) as i32 as f32,
+            Source::Pad(b) => self.pad_buttons.contains(&b) as i32 as f32,
+            Source::Axis(a, pos) => {
+                let v = self.pad_axes[a.index()] * if pos { 1.0 } else { -1.0 };
+                if v <= self.deadzone {
+                    0.0
+                } else {
+                    ((v - self.deadzone) / (1.0 - self.deadzone)).min(1.0)
+                }
+            }
+        }
+    }
+
+    /// Todas las fuentes mantenidas ahora, en orden estable (teclas, botones, ejes por encima de 0,5).
+    pub fn held_sources(&self) -> Vec<Source> {
+        let mut v: Vec<Source> = self.keys.iter().map(|&k| Source::Key(k)).chain(self.pad_buttons.iter().map(|&b| Source::Pad(b))).collect();
+        for a in PadAxis::ALL {
+            for pos in [true, false] {
+                if self.pad_axes[a.index()] * if pos { 1.0 } else { -1.0 } > 0.5 {
+                    v.push(Source::Axis(a, pos));
+                }
+            }
+        }
+        v.sort_by_key(|s| s.to_string());
+        v
+    }
+
+    /// Valor 0..1 de una accion del mapa para un dispositivo (el maximo de sus fuentes).
+    pub fn action_value(&self, map: &ActionMap, dev: Device, id: &str) -> f32 {
+        map.sources(dev, id).iter().map(|&s| self.source_value(s)).fold(0.0, f32::max)
+    }
+
+    /// ¿Esta mantenida la accion del mapa en cualquiera de los dos perfiles?
+    pub fn action_down(&self, map: &ActionMap, id: &str) -> bool {
+        [Device::Keyboard, Device::Gamepad].iter().any(|&d| self.action_value(map, d, id) > 0.5)
     }
 
     fn any(&self, ks: &[Key]) -> bool {
@@ -181,6 +256,34 @@ impl Input {
         if let Some(g) = self.gilrs.as_mut() {
             use gilrs::{Axis, Button, EventType};
             while let Some(ev) = g.next_event() {
+                match ev.event {
+                    EventType::AxisChanged(a, v, _) => {
+                        let pa = match a {
+                            Axis::LeftStickX => Some(PadAxis::LeftX),
+                            Axis::LeftStickY => Some(PadAxis::LeftY),
+                            Axis::RightStickX => Some(PadAxis::RightX),
+                            Axis::RightStickY => Some(PadAxis::RightY),
+                            _ => None,
+                        };
+                        if let Some(pa) = pa {
+                            self.pad_axes[pa.index()] = v;
+                        }
+                    }
+                    EventType::ButtonPressed(b, _) | EventType::ButtonReleased(b, _) => {
+                        if let Some(pb) = PadButton::from_gilrs(b) {
+                            if matches!(ev.event, EventType::ButtonPressed(..)) {
+                                self.pad_buttons.insert(pb);
+                            } else {
+                                self.pad_buttons.remove(&pb);
+                            }
+                        }
+                    }
+                    EventType::Disconnected => {
+                        self.pad_buttons.clear();
+                        self.pad_axes = [0.0; 4];
+                    }
+                    _ => {}
+                }
                 match ev.event {
                     EventType::AxisChanged(a, v, _) => match a {
                         Axis::LeftStickX => self.pad.lx = v,
