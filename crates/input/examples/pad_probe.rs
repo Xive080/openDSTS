@@ -11,7 +11,7 @@ fn main() {
         println!("mando {id}: {} (uuid {:?}, mapping {:?}, conectado {})", p.name(), p.uuid(), p.mapping_source(), p.is_connected());
     }
     let t = std::time::Instant::now();
-    while t.elapsed().as_secs() < 15 {
+    while t.elapsed().as_secs() < 90 {
         while let Some(ev) = g.next_event() {
             println!("{:?}", ev);
         }
