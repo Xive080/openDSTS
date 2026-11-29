@@ -1,0 +1,9 @@
+[package]
+name = "i18n"
+edition.workspace = true
+version.workspace = true
+description = "Localizacion agnostica: tablas de textos por idioma (strings 1), respaldo, variables, plurales declarados, verificacion y hot reload"
+
+[[bin]]
+name = "i18n-check"
+path = "src/main.rs"
