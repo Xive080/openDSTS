@@ -1,0 +1,302 @@
+dmap 1
+name green_gym
+# Generado por tools/make_green_gym.py. Terreno y rocas del motor/juego; carteles en gym_carteles.glb
+camera 0 37.0 33.0 19.5 0 0 0
+sky 0.45 0.62 0.85
+fog 0.62 0.74 0.84 120 400 0.0004
+sun 0.45 0.85 0.35 1.7
+ambient 0.70 0.78 0.86 0.42 0.40 0.34
+look 0.36 0.72 0.98 0.25 57343
+
+entity terreno custom proc:terrain
+  prop args 26 200 11 0.25 3.5 grass_01_c soil_01_c sandbag_01_c
+
+entity estanque custom proc:pond
+  prop args 2.3 -12.2 3.1 2.7 0.35 -0.1
+
+entity camino custom proc:path
+  prop args 2.6 -16 -2.5 -9 -3.2 -3 -3.6 3 -4.4 9 -5.2 16 -6.5
+
+entity parche_0 custom proc:patch
+  prop args 9.5 3.0 3.2
+
+entity parche_1 custom proc:patch
+  prop args -8.5 6.3 2.4
+
+entity parche_2 custom proc:patch
+  prop args -2.0 9.0 2.0
+
+entity parche_3 custom proc:patch
+  prop args 2.3 -8.5 3.0
+
+entity evitar_estanque custom proc:keepout
+  prop args 2.3 -12.2 6
+
+entity evitar_roca custom proc:keepout
+  prop args 10 0 5
+
+entity carteles model ../../../../../DSTS-textures/maps/obj/gym_carteles.glb
+  pos 0 0 0
+  prop collide none
+
+entity fuente_roca_0 model game:d07cliff01d.geom
+  pos 6.20 0 -12.20
+  rot 0 0.0000 0 1.0000
+  scale 0.42 0.48 0.45
+  prop snap ground ground
+
+entity fuente_roca_1 model game:d05rock00.geom
+  pos 5.81 0 -10.68
+  rot 0 0.3723 0 0.9281
+  scale 0.49 0.44 0.45
+  prop snap ground ground
+
+entity fuente_roca_2 model game:d07cliff01c.geom
+  pos 4.73 0 -9.46
+  rot 0 0.6911 0 0.7228
+  scale 0.35 0.37 0.45
+  prop snap ground ground
+
+entity fuente_roca_3 model game:d07cliff01e.geom
+  pos 3.17 0 -8.79
+  rot 0 0.9105 0 0.4136
+  scale 0.42 0.32 0.45
+  prop snap ground ground
+
+entity fuente_roca_4 model game:d07cliff01d.geom
+  pos 1.43 0 -8.79
+  rot 0 0.9990 0 0.0449
+  scale 0.49 0.35 0.45
+  prop snap ground ground
+
+entity fuente_roca_5 model game:d05rock00.geom
+  pos -0.13 0 -9.46
+  rot 0 0.9439 0 -0.3303
+  scale 0.35 0.42 0.45
+  prop snap ground ground
+
+entity fuente_roca_6 model game:d07cliff01c.geom
+  pos -1.21 0 -10.68
+  rot 0 0.7531 0 -0.6579
+  scale 0.42 0.48 0.45
+  prop snap ground ground
+
+entity fuente_roca_7 model game:d07cliff01e.geom
+  pos -1.60 0 -12.20
+  rot 0 0.4540 0 -0.8910
+  scale 0.49 0.46 0.45
+  prop snap ground ground
+
+entity fuente_roca_8 model game:d07cliff01d.geom
+  pos -1.21 0 -13.72
+  rot 0 0.0896 0 -0.9960
+  scale 0.35 0.39 0.45
+  prop snap ground ground
+
+entity fuente_roca_9 model game:d05rock00.geom
+  pos -0.13 0 -14.94
+  rot 0 -0.2876 0 -0.9578
+  scale 0.42 0.33 0.45
+  prop snap ground ground
+
+entity fuente_roca_10 model game:d07cliff01c.geom
+  pos 1.43 0 -15.61
+  rot 0 -0.6235 0 -0.7818
+  scale 0.49 0.33 0.45
+  prop snap ground ground
+
+entity fuente_roca_11 model game:d07cliff01e.geom
+  pos 3.17 0 -15.61
+  rot 0 -0.8697 0 -0.4935
+  scale 0.35 0.40 0.45
+  prop snap ground ground
+
+entity fuente_roca_12 model game:d07cliff01d.geom
+  pos 4.73 0 -14.94
+  rot 0 -0.9909 0 -0.1342
+  scale 0.43 0.47 0.45
+  prop snap ground ground
+
+entity fuente_roca_13 model game:d05rock00.geom
+  pos 5.81 0 -13.72
+  rot 0 -0.9697 0 0.2443
+  scale 0.49 0.47 0.45
+  prop snap ground ground
+
+entity luz_fuente light point
+  pos 2.3 1.2 -12.2
+  prop color 0.35 0.9 1.0
+  prop intensity 14
+  prop radius 10
+
+entity roca_grande model game:d05rock00.geom
+  pos 10.4 0 0.2
+  scale 1.6 1.6 1.6
+  prop snap ground ground
+
+entity col_roca collider sphere 3.1
+  pos 10.4 1.4 0.2
+
+entity col_fuente collider box 7.4 1.0 6.6
+  pos 2.3 0.5 -12.2
+
+entity barril custom proc:cyl
+  pos -8.4 0 6.4
+  prop texture d04woodfloor01_c
+  prop args 0.75 1.3 0.55 0.40 0.28
+  prop snap ground ground
+
+entity col_barril collider box 1.5 1.3 1.5
+  pos -8.4 0.65 6.4
+
+entity objeto_rojo custom proc:cyl
+  pos -10.3 0 1.4
+  prop texture walllow01_c
+  prop args 0.8 0.9 0.85 0.12 0.10
+  prop snap ground ground
+
+entity valla_d_poste_0 custom proc:box
+  pos 6.50 0 5.60
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_d_poste_1 custom proc:box
+  pos 7.70 0 5.80
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_d_poste_2 custom proc:box
+  pos 8.90 0 6.00
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_d_poste_3 custom proc:box
+  pos 10.10 0 6.20
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_d_poste_4 custom proc:box
+  pos 11.30 0 6.40
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_d_poste_5 custom proc:box
+  pos 12.50 0 6.60
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_d_rail_0 custom proc:box
+  pos 9.50 0.45 6.10
+  rot 0 -0.0825 0 0.9966
+  prop texture d04woodfloor01_c
+  prop args 6.08 0.1 0.08 0.25 0.17 0.10
+  prop collide no
+
+entity valla_d_rail_1 custom proc:box
+  pos 9.50 0.85 6.10
+  rot 0 -0.0825 0 0.9966
+  prop texture d04woodfloor01_c
+  prop args 6.08 0.1 0.08 0.25 0.17 0.10
+  prop collide no
+
+entity col_valla_d collider box 6.08 1.2 0.3
+  pos 9.50 0.6 6.10
+  rot 0 -0.0825 0 0.9966
+
+entity valla_a_poste_0 custom proc:box
+  pos -9.00 0 10.20
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_a_poste_1 custom proc:box
+  pos -7.75 0 9.90
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_a_poste_2 custom proc:box
+  pos -6.50 0 9.60
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_a_poste_3 custom proc:box
+  pos -5.25 0 9.30
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_a_poste_4 custom proc:box
+  pos -4.00 0 9.00
+  prop texture d04woodfloor01_c
+  prop args 0.16 1.1 0.16 0.25 0.17 0.10
+  prop snap ground ground
+  prop collide no
+
+entity valla_a_rail_0 custom proc:box
+  pos -6.50 0.45 9.60
+  rot 0 0.1175 0 0.9931
+  prop texture d04woodfloor01_c
+  prop args 5.14 0.1 0.08 0.25 0.17 0.10
+  prop collide no
+
+entity valla_a_rail_1 custom proc:box
+  pos -6.50 0.85 9.60
+  rot 0 0.1175 0 0.9931
+  prop texture d04woodfloor01_c
+  prop args 5.14 0.1 0.08 0.25 0.17 0.10
+  prop collide no
+
+entity col_valla_a collider box 5.14 1.2 0.3
+  pos -6.50 0.6 9.60
+  rot 0 0.1175 0 0.9931
+
+entity arboles_0 custom proc:scatter
+  prop args treel01.geom -27 -27 27 -20 40 3 0.45 0.65
+
+entity arboles_1 custom proc:scatter
+  prop args treel01.geom -27 16 27 27 36 4 0.45 0.65
+
+entity arboles_2 custom proc:scatter
+  prop args treel01.geom -27 -20 -22.5 16 14 5 0.45 0.65
+
+entity arboles_3 custom proc:scatter
+  prop args treel01.geom 22.5 -20 27 16 14 6 0.45 0.65
+
+entity muro_n collider box 26 4 0.5
+  pos 0 2 -22
+
+entity muro_s collider box 26 4 0.5
+  pos 0 2 22
+
+entity muro_o collider box 0.5 4 22
+  pos -22 2 0
+
+entity muro_e collider box 0.5 4 22
+  pos 22 2 0
+
+entity inicio spawn
+  pos 13 0.5 11
+  rot 0 0.92387953 0 -0.38268343
+
+entity salida trigger
+  pos 18.5 1.5 15.5
+  half 3 3 3
+  event ir:claro_completo.dmap@desde_gym
