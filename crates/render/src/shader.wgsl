@@ -184,6 +184,15 @@ fn vs_main(v: VsIn) -> VsOut {
     o.splat = v.weights;
     o.tangent = vec4<f32>(t, v.tangent.w);
     o.clip = g.viewproj * vec4<f32>(p, 1.0);
+    if (mat.params.z > 0.5) {
+        // sin iluminación (ayudas de depuración, cielo): se acerca la PROFUNDIDAD a la cámara una milésima de la
+        // distancia (xy y w intactos) para que nunca empate con la geometría que perfila; sin esto el empate se
+        // resolvía al azar entre envíos (3 píxeles de borde cambiaban entre fotogramas).
+        let d = g.eye.xyz - p;
+        // base 1e-3 y 5e-4 más por capa (mat.emissive.w, sin uso en materiales sin iluminación)
+        let q = g.viewproj * vec4<f32>(p + d * (1e-3 + 5e-4 * mat.emissive.w), 1.0);
+        o.clip.z = q.z / q.w * o.clip.w;
+    }
     return o;
 }
 

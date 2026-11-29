@@ -838,6 +838,14 @@ impl Renderer {
 
     /// Como [`Renderer::upload_mesh`]; con `unlit` el color sale tal cual (sin iluminación ni sombras): ayudas de depuración.
     pub fn upload_mesh_ex(&mut self, assets: &mut Assets, verts: Vec<Vertex>, strip: &[u16], mat: &ProcMaterial, unlit: bool) -> Model {
+        self.upload_mesh_layer(assets, verts, strip, mat, unlit, 0)
+    }
+
+    /// Como [`Renderer::upload_mesh_ex`] con una `capa` de profundidad para mallas sin iluminación: cada capa se acerca
+    /// un poco más a la cámara que la anterior (ver `vs_main`), de modo que dos lotes de ayudas que se solapan en el
+    /// mismo plano (rejilla y caja, por ejemplo) nunca empatan en profundidad. Un empate entre fragmentos de
+    /// colores distintos lo resuelve la GPU en orden no determinista (RADV), y la imagen cambia entre envíos.
+    pub fn upload_mesh_layer(&mut self, assets: &mut Assets, verts: Vec<Vertex>, strip: &[u16], mat: &ProcMaterial, unlit: bool, layer: u32) -> Model {
         let mut tex = [self.white.clone(), self.white.clone(), self.white.clone()];
         let (mut ok, mut missing) = (0, Vec::new());
         for (i, n) in mat.textures.iter().enumerate() {
@@ -854,6 +862,7 @@ impl Renderer {
         let params = [0.0, if mat.terrain { 1.0 } else { 0.0 }, 0.0, 0.0];
         let mut ex = self.neutral_extra(Vec::new(), mat.blend == Blend::Opaque && !unlit);
         ex.unlit = unlit;
+        ex.emissive[3] = layer.min(64) as f32;
         let d = self.make_draw(verts, Idx::Strip(strip), mat.color, params, mat.blend, &tex, false, Vec::new(), ex);
         let caster_aabb = caster_bounds(std::slice::from_ref(&d));
         Model { draws: vec![d], textures_ok: ok, textures_missing: missing, caster_aabb }
@@ -1152,7 +1161,14 @@ impl Renderer {
         // visibilidad por instancia en la cámara (la caja de los casters con un margen); las opacas se agrupan por modelo
         let main_vis: Vec<bool> = insts.iter().map(|i| i.model.caster_aabb.is_none_or(|(l, h)| i.xf.is_none() || !box_outside(&vp, i.xf.as_ref(), l - Vec3::splat(0.5), h + Vec3::splat(0.5), true))).collect();
         let mut opaque_runs: Vec<usize> = order.iter().rev().copied().filter(|&ii| main_vis[ii]).collect();
-        opaque_runs.sort_by_key(|&ii| insts[ii].model as *const Model as usize);
+        // Agrupar por modelo con un orden ESTABLE: la clave es la posición de la primera instancia del modelo, no su
+        // dirección de memoria (esta cambia entre fotogramas y volvía no determinista el orden de dibujo, y con él el
+        // resultado de cualquier empate de profundidad entre lotes).
+        let mut first_of: std::collections::HashMap<*const Model, usize> = Default::default();
+        for (k, i) in insts.iter().enumerate() {
+            first_of.entry(i.model as *const Model).or_insert(k);
+        }
+        opaque_runs.sort_by_key(|&ii| first_of[&(insts[ii].model as *const Model)]);
         let mut reps: std::collections::HashMap<*const Model, u32> = Default::default();
         for i in insts {
             *reps.entry(i.model as *const Model).or_default() += 1;

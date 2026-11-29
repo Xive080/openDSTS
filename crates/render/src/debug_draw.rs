@@ -215,10 +215,10 @@ impl Renderer {
     pub fn upload_debug(&mut self, dd: &DebugDraw, thickness: f32) -> Vec<Model> {
         let mut assets = Assets::empty();
         let mut out = Vec::new();
-        for b in dd.batches(thickness) {
+        for (layer, b) in dd.batches(thickness).into_iter().enumerate() {
             let Ok(strip) = b.mesh.to_strip() else { continue };
             let mat = ProcMaterial { color: b.color, blend: Blend::Opaque, ..Default::default() };
-            out.push(self.upload_mesh_ex(&mut assets, b.mesh.verts.clone(), &strip, &mat, true));
+            out.push(self.upload_mesh_layer(&mut assets, b.mesh.verts.clone(), &strip, &mat, true, layer as u32));
         }
         out
     }
