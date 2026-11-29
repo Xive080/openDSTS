@@ -10,8 +10,8 @@
 //!   --no-companion lo desactiva).
 //!   Interacción: la tecla E (o el botón de acción) junto a un trigger del mapa con `prop interact true` dispara `when interact EVENTO` (ver `app::interact`).
 //!   Audio (feature `audio`, crate `audio`; con `device` sale por el altavoz, sin ella solo a WAV/nulo): --audio-null (por defecto en --headless),
-//!   --audio-wav fichero.wav (escribe el audio de la sesión), --music [ID=]ruta y --sfx [ID=]ruta (pistas que da el juego; la primera --music suena
-//!   en bucle), --audio-ui move=ID,confirm=ID,cancel=ID, --bus-volume BUS=N. Entidades con `prop sound ID` suenan en 3D (ver `app::audio_glue`);
+//!   --audio-wav fichero.wav (escribe el audio de la sesión), --music [ID=]ruta y --sfx [ID=]ruta (pistas que da el juego; solo se registran: las inicia un guion
+//!   o --music-autoplay, que hace sonar la primera en bucle), --audio-ui move=ID,confirm=ID,cancel=ID, --bus-volume BUS=N. Entidades con `prop sound ID` suenan en 3D (ver `app::audio_glue`);
 //!   con --events los guiones tienen play/music/stop_music/volume.
 //!   --overlay: el inspector arranca visible (también sale en --screenshot y --headless).
 //!   Luces/postproceso por línea de órdenes: --night --no-lights --no-tiles --lights N --no-bloom --bloom x --exposure x
