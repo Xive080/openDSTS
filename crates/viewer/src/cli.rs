@@ -9,6 +9,128 @@
 use crate::input::Script;
 use std::path::PathBuf;
 
+/// Todas las banderas que reconoce el binario (comunes y de cada visor). El test de `--help` exige que el texto de ayuda
+/// mencione cada una y que toda bandera leída con `flag`/`has_flag` en el código esté aquí.
+pub const FLAGS: &[&str] = &[
+    "--help", "--headless", "--screenshot", "--size", "--script", "--frames", "--no-panel", "--no-grid", "--no-axes", "--ui-font", "--ui-theme", "--gamedata", "--tab",
+    // modelos
+    "--clip", "--time", "--speed", "--pause", "--play", "--debug", "--light", "--bg", "--col", "--turntable", "--ab", "--compare",
+    // mapas
+    "--report", "--select", "--hide", "--show", "--measure", "--player", "--find-gaps",
+    // eventos
+    "--set", "--item", "--slots", "--break", "--trigger", "--run", "--answer", "--steps", "--edit", "--cmd-sel", "--cmd-text",
+];
+
+/// Texto de `viewer --help`.
+pub const HELP: &str = "\
+viewer: visor del motor para modelos, mapas y guiones de eventos.
+
+USO
+  viewer FICHERO [banderas]      (las banderas van DETRAS del fichero)
+  viewer --help                  esta ayuda (codigo de salida 0)
+
+MODO (sale de la extension del fichero)
+  .glb .gltf .obj   visor de modelos (animaciones, estadisticas, comparar A/B)
+  .dmap             visor de mapas (capas, validacion, seleccion por clic, edicion basica)
+  .ev               visor y editor grafico de guiones de eventos (fuente, grafo, depurador)
+
+BANDERAS COMUNES
+  --headless             sin ventana: simula y termina (--screenshot ya implica sin ventana)
+  --screenshot OUT.png   guarda una captura PNG tras simular y sale
+  --size AxB             tamano de la captura/ventana (defecto 1280x720)
+  --script \"EV;EV\"       guion de teclas y raton, ver GUION
+  --frames N             fotogramas simulados antes de la captura (2 si hay guion, o su duracion a 60 Hz)
+  --no-panel             oculta el panel lateral
+  --no-grid              oculta la rejilla
+  --no-axes              oculta los ejes
+  --ui-font F.ttf        fuente de la interfaz (si no existe: aviso y fuente bitmap sin acentos)
+  --ui-theme T.dtheme    tema de la interfaz
+  --gamedata DIR         carpeta de datos del juego (o variable ENGINE_GAMEDATA); si no existe, aviso y se sigue
+  --tab T                pestana inicial del panel: nombre o numero desde 0
+                         modelos: datos anim vista stats a/b | mapas: mundo datos entidad jugador informe
+                         eventos: fuente grafo depurar estado disparos editar
+  --help                 muestra esta ayuda
+
+MODELOS (.glb .gltf .obj)
+  --clip N|NOMBRE        clip de animacion (numero o nombre)
+  --time S               tiempo de animacion en segundos
+  --speed X              velocidad de reproduccion
+  --pause | --play       detiene o reproduce
+  --debug LISTA          skeleton,names,normals,tangents,aabb,sphere,axes,ruler,wire,hide-solid
+  --light motor|estudio|neutra
+  --bg X                 fondo, de 0 a 1
+  --col hide|all|only    colisiones (piezas COL_)
+  --turntable            gira el modelo
+  --ab ab|a|b            con --compare: que lado se ve
+  --compare OTRO.glb     segundo modelo para comparar A/B
+
+MAPAS (.dmap)
+  --report F.txt         escribe el informe de validacion y sigue
+  --select NOMBRE        selecciona una entidad
+  --hide CAPAS | --show CAPAS    capas separadas por comas: models terrain water fog sky light collision lights triggers spawns sound labels props
+  --measure A,B          mide la distancia entre dos entidades
+  --player [NOMBRE|x,y,z]        coloca la capsula del jugador
+  --find-gaps [PASO]     busca huecos con rayos en cuadricula
+
+EVENTOS (.ev)
+  --set k=v,k=v          variables iniciales (numeros, true/false o texto)
+  --item id=n,id=n       inventario inicial
+  --slots DIR            carpeta de guardado de partidas del visor
+  --break EV:LINEA       punto de ruptura del depurador
+  --trigger TIPO:NOMBRE  dispara un `when` (por ejemplo interact:puerta)
+  --debug [EVENTO]       abre el depurador en un evento (por defecto el seleccionado)
+  --run                  ejecuta el evento seleccionado
+  --answer 0,1,...       respuestas a las preguntas (choice) en orden
+  --steps N              pasos del depurador
+  --cmd-sel N            selecciona la linea N del evento en la pestana editar
+  --cmd-text TEXTO       texto del campo de comando
+  --edit OP|OP|...       operaciones de edicion en texto plano (ver EDICION)
+
+EDICION (--edit)
+  Las operaciones van separadas por '|' y sus campos por ':' (NUNCA por espacios):
+    new:NOMBRE                      crea un evento
+    rename:A>B                      renombra y actualiza las referencias
+    delete:NOMBRE                   borra un evento
+    edge:A>B[:call]                 anade goto (o call) de A a B
+    unedge:A>B[:call|choice]        quita esa arista
+    cmd+:EVENTO:IDX:TEXTO           inserta un comando en la posicion IDX
+    cmd=:EVENTO:IDX:TEXTO           sustituye el comando IDX
+    cmd-:EVENTO:IDX                 borra el comando IDX
+    cmdmv:EVENTO:DE:A               mueve un comando
+    when+:EVENTO:TIPO:NOMBRE        anade un disparador (interact, enter...)
+    when-:EVENTO:IDX                quita el disparador IDX
+    pos:NOMBRE:X:Y                  posicion del nodo (fichero .ev.layout)
+    save | undo | redo
+  Ejemplos:
+    viewer c1.ev --edit 'new:fin|edge:inicio>fin|cmd+:fin:0:say \"Narrador\" \"Fin\"|save' --headless
+    viewer c1.ev --edit 'rename:a>b|when+:b:interact:puerta' --screenshot out.png
+  'save' se niega (sin tocar nada) si el guion tiene errores o no hay cambios. La primera vez que guarda en la sesion
+  copia el original a FICHERO.bak; si ya existe, FICHERO.bak.1, .bak.2... (nunca se borra una copia). El visor de
+  mapas hace lo mismo con NOMBRE.dmap.bak.
+
+GUION (--script)
+  Eventos separados por ';', cada uno 'orden@tiempo' (segundos):
+    TECLA@T                pulsacion: f tab f3 g escape backspace delete home end z y n
+    TECLA@T0-T1            tecla mantenida: w a s d q e shift ctrl space up down left right enter x
+    drag@T=DX,DY           arrastre con boton izquierdo (gira/mira)
+    pan@T=DX,DY            arrastre con boton derecho (desplaza)
+    wheel@T=N              rueda del raton
+    click@T=X,Y            clic en el pixel X,Y
+    type@T=TEXTO           teclea texto en el campo activo
+  Ejemplos:
+    --script \"w@0-2;drag@1=30,-4;f@2\"
+    --script \"click@0.5=640,360;type@1=hola;enter@1.5\"
+
+ATAJOS
+  Todos:    raton izq. gira/mira, der. desplaza, rueda zoom o velocidad, W A S D mueven, E/Q suben y bajan,
+            Ctrl baja, Shift acelera, Tab cambia de camara, F encuadra, G rejilla, F3 inspector
+  Modelos:  Espacio pausa/reproduce la animacion
+  Mapas:    clic selecciona (con raycast), Intro teletransporta la camara a la seleccion, flechas mueven la
+            capsula del jugador y Espacio salta; Ctrl+Z deshace el movimiento de una entidad
+  Eventos:  Ctrl+S guarda, Ctrl+Z deshace, Ctrl+Y rehace, Supr borra el nodo o arista seleccionado,
+            Esc cancela, arrastre mueve nodos del grafo, Ctrl con una arista crea un call
+";
+
 #[derive(Debug, Clone)]
 pub struct Cli {
     pub file: PathBuf,
@@ -121,6 +243,25 @@ mod tests {
         assert!(w[1].contains("--gamedata") && w[1].contains("/no/existe"));
         let ok = Cli::parse(&["a.glb".into(), "--gamedata".into(), std::env::temp_dir().display().to_string()]).unwrap();
         assert!(ok.path_warnings().iter().all(|m| !m.contains("--gamedata")));
+    }
+    #[test]
+    fn la_ayuda_menciona_cada_bandera_y_toda_bandera_del_codigo_esta_registrada() {
+        for f in FLAGS {
+            assert!(HELP.contains(f), "la ayuda no menciona {f}");
+        }
+        let fuentes = [include_str!("model.rs"), include_str!("map.rs"), include_str!("events.rs"), include_str!("events_ops.rs"), include_str!("viewer.rs"), include_str!("shell.rs")];
+        for src in fuentes {
+            for pat in ["flag(\"--", "has_flag(\"--"] {
+                for parte in src.split(pat).skip(1) {
+                    let nombre: String = parte.chars().take_while(|c| c.is_ascii_lowercase() || *c == '-').collect();
+                    let f = format!("--{nombre}");
+                    if f == "--mi" {
+                        continue; // bandera inventada en un test
+                    }
+                    assert!(FLAGS.contains(&f.as_str()), "{f} se lee en el codigo pero no esta en cli::FLAGS");
+                }
+            }
+        }
     }
     #[test]
     fn errores() {

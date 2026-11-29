@@ -217,6 +217,8 @@ pub struct MapViewer {
     undo: Vec<(usize, MV, world::math::Quat)>,
     /// Hay cambios sin guardar en memoria.
     edited: bool,
+    /// Ya se hizo la copia `.bak` numerada de esta sesión.
+    backup_done: bool,
     /// Por qué no se puede guardar (calculado al leer el fichero); `None` = se puede.
     save_block: Option<String>,
     save_msg: String,
@@ -723,7 +725,7 @@ impl MapViewer {
         }
     }
 
-    /// Guarda el mapa con la forma canónica de `world`, dejando antes `NOMBRE.dmap.bak`. Se niega si
+    /// Guarda el mapa con la forma canónica de `world`, dejando antes (solo en el primer guardado de la sesión) `NOMBRE.dmap.bak`, o `.bak.1`, `.bak.2`... si ya existe. Se niega si
     /// [`MapViewer::save_blocker`] lo impide o si el fichero cambió en disco desde la última lectura.
     pub fn save(&mut self) -> Result<(), String> {
         if let Some(b) = &self.save_block {
@@ -742,7 +744,13 @@ impl MapViewer {
             o.push(suffix);
             PathBuf::from(o)
         };
-        std::fs::copy(&self.path, with(".bak")).map_err(|e| format!("copia .bak: {e}"))?;
+        if !self.edited {
+            return Err("nada que guardar".into());
+        }
+        if !self.backup_done {
+            crate::events::editor::backup_numbered(&self.path)?;
+            self.backup_done = true;
+        }
         let tmp = with(".tmp");
         std::fs::write(&tmp, &text).map_err(|e| format!("{}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
@@ -1547,6 +1555,28 @@ mod tests {
         assert!(f.with_extension("dmap.bak").exists());
         assert_eq!(World::parse(&fs::read_to_string(f.with_extension("dmap.bak")).unwrap()).unwrap().entity("farol").unwrap().pos.y, 3.0);
         assert!(!v.edited);
+    }
+
+    #[test]
+    fn bak_numerados_una_copia_por_sesion_y_nada_que_guardar() {
+        let (f, mut v) = inter("numerados", INTER);
+        assert_eq!(v.save().unwrap_err(), "nada que guardar");
+        assert!(!f.with_extension("dmap.bak").exists());
+        v.select_name("farol");
+        assert!(v.nudge(Vec3::X, 1.0));
+        v.save().unwrap();
+        assert!(v.nudge(Vec3::X, 1.0));
+        v.save().unwrap();
+        let b = |n: &str| PathBuf::from(format!("{}.bak{n}", f.display()));
+        assert!(b("").exists() && !b(".1").exists(), "un solo .bak por sesion");
+        // sesion nueva sobre el mismo fichero: .bak.1, y el primero no se toca
+        let primero = fs::read_to_string(b("")).unwrap();
+        let mut v2 = MapViewer::open_data(&f).unwrap();
+        v2.select_name("farol");
+        assert!(v2.nudge(Vec3::X, 1.0));
+        v2.save().unwrap();
+        assert!(b(".1").exists());
+        assert_eq!(fs::read_to_string(b("")).unwrap(), primero);
     }
 
     #[test]

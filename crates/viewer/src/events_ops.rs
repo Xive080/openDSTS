@@ -36,6 +36,9 @@ pub(super) fn wrap(s: &str, n: usize) -> Vec<String> {
     chars.chunks(n.max(1)).map(|c| c.iter().collect()).collect()
 }
 
+/// Operaciones de `--edit` (para detectar espacios en lugar de ':').
+const KNOWN_OPS: [&str; 15] = ["new", "rename", "delete", "edge", "unedge", "cmd+", "cmd=", "cmd-", "cmdmv", "when+", "when-", "pos", "save", "undo", "redo"];
+
 impl EventsViewer {
     // ------------------------------------------------------------------ carga y sincronía
 
@@ -93,7 +96,7 @@ impl EventsViewer {
         }
     }
 
-    pub(super) fn save_file(&mut self) {
+    pub(super) fn save_file(&mut self) -> bool {
         let names: Vec<String> = self.events().into_iter().map(|e| e.0).collect();
         match self.ed.save() {
             Ok(()) => {
@@ -104,8 +107,12 @@ impl EventsViewer {
                 } else {
                     self.status = self.ed.status.clone();
                 }
+                true
             }
-            Err(e) => self.status = format!("no se guardó: {e}"),
+            Err(e) => {
+                self.status = format!("no se guardó: {e}");
+                false
+            }
         }
     }
     pub(super) fn do_undo(&mut self) {
@@ -666,8 +673,7 @@ impl EventsViewer {
                 true
             }
             "save" => {
-                self.save_file();
-                self.ed.status.starts_with("guardado")
+                self.save_file()
             }
             "undo" => {
                 self.do_undo();
@@ -677,7 +683,14 @@ impl EventsViewer {
                 self.do_redo();
                 true
             }
-            _ => return Err(format!("operación de edición desconocida: {op}")),
+            _ => {
+                let first = op.split_whitespace().next().unwrap_or("");
+                if op.contains(char::is_whitespace) && KNOWN_OPS.contains(&first) {
+                    let fixed: Vec<&str> = op.split_whitespace().collect();
+                    return Err(format!("`{op}`: los campos de --edit se separan con ':' y no con espacios; pruebe `{}`", fixed.join(":")));
+                }
+                return Err(format!("operación de edición desconocida: {op} (use new, rename, delete, edge, unedge, cmd+, cmd=, cmd-, cmdmv, when+, when-, pos, save, undo, redo; vea viewer --help)"));
+            }
         };
         if ok {
             Ok(())

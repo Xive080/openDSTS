@@ -26,6 +26,17 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+/// Antepone el nombre del fichero a un error de carga SOLO si el mensaje no lo lleva ya (evita `c1.ev: c1.ev: ...`).
+pub fn with_file(file: &Path, e: String) -> String {
+    let shown = file.display().to_string();
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
+    if e.starts_with(&shown) || name.as_ref().is_some_and(|n| e.contains(&format!("{n}:"))) {
+        e
+    } else {
+        format!("{shown}: {e}")
+    }
+}
+
 /// Paso «bonito» (1, 2, 5 x 10^n) para una rejilla de unas 8 casillas por lado de `extent`.
 pub fn nice_step(extent: f32) -> f32 {
     let raw = (extent / 8.0).max(1e-4);
@@ -84,7 +95,7 @@ impl Shell {
             eprintln!("aviso: {w}");
         }
         let assets = make_assets(cli)?;
-        viewer.load(&mut LoadCtx { renderer: r, assets, cli }, &cli.file).map_err(|e| format!("{}: {e}", cli.file.display()))?;
+        viewer.load(&mut LoadCtx { renderer: r, assets, cli }, &cli.file).map_err(|e| with_file(&cli.file, e))?;
         let mut theme = match &cli.ui_theme {
             Some(p) => Theme::load(p)?,
             None => Theme::builtin(),
@@ -526,5 +537,18 @@ mod tests {
         assert_eq!(key_names(KeyCode::KeyW).0, Some("w"));
         assert_eq!(key_names(KeyCode::Tab).1, Some("tab"));
         assert_eq!(key_names(KeyCode::F11), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod with_file_tests {
+    use super::with_file;
+    use std::path::Path;
+    #[test]
+    fn un_solo_nombre_de_fichero_en_el_error() {
+        let f = Path::new("/x/c1.ev");
+        assert_eq!(with_file(f, "/x/c1.ev: línea 3: mal".into()), "/x/c1.ev: línea 3: mal");
+        assert_eq!(with_file(f, "c1.ev: mal".into()), "c1.ev: mal");
+        assert_eq!(with_file(f, "línea 3: mal".into()), "/x/c1.ev: línea 3: mal");
     }
 }

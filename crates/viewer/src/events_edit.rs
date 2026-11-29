@@ -74,6 +74,27 @@ impl Layout {
     }
 }
 
+/// Ruta libre para la copia de seguridad de `path`: `FICHERO.bak`, y si existe `FICHERO.bak.1`, `.bak.2`...
+pub fn next_backup_path(path: &Path) -> PathBuf {
+    let with = |suffix: String| {
+        let mut o = path.as_os_str().to_os_string();
+        o.push(suffix);
+        PathBuf::from(o)
+    };
+    let first = with(".bak".into());
+    if !first.exists() {
+        return first;
+    }
+    (1u32..).map(|n| with(format!(".bak.{n}"))).find(|p| !p.exists()).expect("hay un número libre")
+}
+
+/// Copia `path` a la siguiente ruta libre de [`next_backup_path`] (nunca sobrescribe una copia previa) y la devuelve.
+pub fn backup_numbered(path: &Path) -> Result<PathBuf, String> {
+    let b = next_backup_path(path);
+    std::fs::copy(path, &b).map_err(|e| format!("copia de seguridad {}: {e}", b.display()))?;
+    Ok(b)
+}
+
 /// Escritura atómica: fichero temporal junto al destino, `sync_all` y `rename`.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
@@ -227,16 +248,21 @@ impl Editor {
     }
 
     // --- disco
-    /// Escribe el texto actual. Con un conflicto pendiente se niega. La primera vez de la sesión copia el
-    /// contenido previo del fichero a `FICHERO.bak` (se sobrescribe el `.bak` de sesiones anteriores).
+    /// Escribe el texto actual. Se niega (sin crear `.bak` ni tocar el fichero) si hay un conflicto pendiente, si el
+    /// guion no parsea o si no hay cambios respecto al disco. La primera vez real de la sesión copia el contenido
+    /// previo con [`backup_numbered`] (`FICHERO.bak`, `.bak.1`, ... sin borrar nunca una copia existente).
     pub fn save(&mut self) -> Result<(), String> {
         if self.conflict.is_some() {
             return Err("el fichero cambió en disco: elija recargar o conservar mis cambios".into());
         }
+        if let Err(e) = Script::parse(self.text()) {
+            return Err(format!("guion con errores: no se guarda (línea {}: {})", e.line, e.msg));
+        }
+        if !self.dirty() {
+            return Err("nada que guardar".into());
+        }
         if !self.backup_done && self.path.exists() {
-            let mut b = self.path.as_os_str().to_os_string();
-            b.push(".bak");
-            std::fs::copy(&self.path, PathBuf::from(b)).map_err(|e| format!("copia de seguridad: {e}"))?;
+            backup_numbered(&self.path)?;
         }
         self.backup_done = true;
         write_atomic(&self.path, self.text().as_bytes())?;
@@ -403,6 +429,48 @@ mod tests {
     }
 
     #[test]
+    fn guardar_rechaza_guion_roto_y_sin_cambios_sin_tocar_nada() {
+        let p = tmp("rechazo");
+        std::fs::write(&p, SRC).unwrap();
+        let mut ed = Editor::new(&p, SRC);
+        assert_eq!(ed.save().unwrap_err(), "nada que guardar");
+        let roto = "event a\n  say \"sin cerrar\n";
+        assert!(Script::parse(roto).is_err(), "el texto de prueba debe ser un guion roto");
+        let mut ed2 = Editor::new(&p, roto);
+        let e = ed2.save().unwrap_err();
+        assert!(e.contains("guion con errores"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), SRC);
+        assert!(!PathBuf::from(format!("{}.bak", p.display())).exists());
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn bak_numerados_sin_borrar_ninguno() {
+        let p = tmp("numerados");
+        std::fs::write(&p, "uno").unwrap();
+        let b = |n: &str| PathBuf::from(format!("{}.bak{n}", p.display()));
+        assert_eq!(backup_numbered(&p).unwrap(), b(""));
+        std::fs::write(&p, "dos").unwrap();
+        assert_eq!(backup_numbered(&p).unwrap(), b(".1"));
+        assert_eq!(backup_numbered(&p).unwrap(), b(".2"));
+        assert_eq!(std::fs::read_to_string(b("")).unwrap(), "uno");
+        assert_eq!(std::fs::read_to_string(b(".1")).unwrap(), "dos");
+        // sesion nueva: no pisa el .bak existente y crea .bak.3
+        std::fs::write(&p, SRC).unwrap();
+        let mut ed = Editor::new(&p, SRC);
+        assert!(ed.replace_command("b", 0, "say \"B\" \"otro\""));
+        ed.save().unwrap();
+        assert_eq!(std::fs::read_to_string(b(".3")).unwrap(), SRC);
+        assert_eq!(std::fs::read_to_string(b("")).unwrap(), "uno");
+        // segundo guardado de la misma sesion: sin copia nueva
+        assert!(ed.insert_command("a", 0, "wait 1"));
+        ed.save().unwrap();
+        let n = std::fs::read_dir(p.parent().unwrap()).unwrap().count();
+        assert!(!b(".4").exists(), "{n} ficheros");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
     fn guardar_hace_bak_una_vez_y_solo_cambian_las_lineas_editadas() {
         let p = tmp("save");
         std::fs::write(&p, SRC).unwrap();
@@ -483,7 +551,8 @@ mod tests {
         assert!(ed.dirty());
         ed.save().unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
-        assert_eq!(std::fs::read_to_string(format!("{}.bak", p.display())).unwrap(), ajeno);
+        assert_eq!(std::fs::read_to_string(format!("{}.bak", p.display())).unwrap(), SRC, "la primera copia no se pisa");
+        assert_eq!(std::fs::read_to_string(format!("{}.bak.1", p.display())).unwrap(), ajeno, "la segunda guarda lo ajeno");
         // recargar: descarta lo propio
         assert!(ed.insert_command("a", 0, "wait 3"));
         assert_eq!(ed.disk_changed(ajeno.clone()), DiskState::Conflict);
