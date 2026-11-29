@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mvgl", "crates/geom", "crates/anim", "crates/render", "crates/gltf", "crates/world", "crates/collide", "crates/app", "crates/texport", "crates/input", "crates/state", "crates/events", "crates/ui", "crates/audio", "crates/viewer", "crates/camera"]
+members = ["crates/mvgl", "crates/geom", "crates/anim", "crates/render", "crates/gltf", "crates/world", "crates/collide", "crates/app", "crates/texport", "crates/input", "crates/state", "crates/events", "crates/ui", "crates/audio", "crates/viewer", "crates/camera", "crates/i18n", "crates/nav", "crates/particles", "crates/settings"]
 
 [workspace.package]
 edition = "2021"

@@ -13,3 +13,6 @@ wgpu = "24"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.29"
+
+[dev-dependencies]
+particles = { path = "../particles" }

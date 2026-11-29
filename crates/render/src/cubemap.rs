@@ -169,7 +169,6 @@ mod tests {
         assert!(at(0, 7)[0] < at(0, 3)[0]);
     }
 
-    use super::*;
 
     fn hdr(w: u32, mips: u32, dxgi: u32) -> Vec<u8> {
         let mut d = vec![0u8; 148];

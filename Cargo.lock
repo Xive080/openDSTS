@@ -123,8 +123,12 @@ dependencies = [
  "geom",
  "glam",
  "gltf",
+ "i18n",
  "input",
+ "nav",
+ "particles",
  "render",
+ "settings",
  "state",
  "ui",
  "winit",
@@ -781,6 +785,7 @@ dependencies = [
 name = "gltf"
 version = "0.1.0"
 dependencies = [
+ "anim",
  "base64",
  "image",
  "serde_json",
@@ -878,6 +883,10 @@ name = "hexf-parse"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
+
+[[package]]
+name = "i18n"
+version = "0.1.0"
 
 [[package]]
 name = "image"
@@ -1248,6 +1257,16 @@ dependencies = [
  "termcolor",
  "thiserror 2.0.21",
  "unicode-xid",
+]
+
+[[package]]
+name = "nav"
+version = "0.1.0"
+dependencies = [
+ "collide",
+ "glam",
+ "render",
+ "world",
 ]
 
 [[package]]
@@ -1689,6 +1708,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "particles"
+version = "0.1.0"
+dependencies = [
+ "glam",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1909,6 +1935,7 @@ dependencies = [
  "glam",
  "gltf",
  "mvgl",
+ "particles",
  "pollster",
  "wgpu",
  "world",
@@ -2053,6 +2080,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "settings"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "input",
+ "render",
+ "state",
+ "ui",
 ]
 
 [[package]]

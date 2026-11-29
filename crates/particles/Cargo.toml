@@ -1,0 +1,8 @@
+[package]
+name = "particles"
+edition.workspace = true
+version.workspace = true
+description = "Particulas CPU deterministas y agnosticas de juego: emisores, curvas de vida, formato `particles 1` y handles de efectos"
+
+[dependencies]
+glam = "0.29"

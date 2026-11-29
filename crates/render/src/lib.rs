@@ -13,6 +13,7 @@ pub mod inspector;
 pub mod lights;
 pub mod map;
 pub mod overlay;
+pub mod particles;
 pub mod ui;
 pub mod lighting;
 pub mod png;
@@ -36,6 +37,7 @@ pub use bloom::Post;
 pub use lighting::{Lighting, Stages};
 pub use lights::{FrameOpts, Light, LightType};
 pub use overlay::Overlay;
+pub use particles::{ParticleBatch, ParticleBlend, ParticleSprite, ParticleTexture};
 pub use ui::{UiLayer, UiQuad};
 pub use skin::Mat3x4;
 
@@ -378,6 +380,7 @@ pub struct Renderer {
     pub last_gpu_ms: std::cell::Cell<Option<f32>>,
     pub(crate) overlay: overlay::OverlayGpu,
     pub(crate) ui: ui::UiGpu,
+    pub(crate) particles: particles::ParticleGpu,
     /// Desglose (ms) del último fotograma medido: sombras, escena (prepasada+color), AO, postproceso.
     pub last_pass_ms: std::cell::Cell<[f32; 4]>,
     /// Tiempo de animación (s) para el viento y el agua; lo fija la aplicación antes de dibujar.
@@ -711,6 +714,7 @@ impl Renderer {
         Ok(Self {
             overlay: overlay::OverlayGpu::new(&device, &queue, COLOR_FORMAT),
             ui: ui::UiGpu::new(&device, COLOR_FORMAT),
+            particles: particles::ParticleGpu::new(&device, &queue, COLOR_FORMAT, bloom::HDR_FORMAT),
             timer,
             last_gpu_ms: Default::default(),
             last_pass_ms: Default::default(),
@@ -1385,6 +1389,10 @@ impl Renderer {
             Some(v) => make_gbg(&gbuf, v),
             None => gbg,
         };
+        let pfx = {
+            let fu = particles::FogU { eye: [cam.eye.x, cam.eye.y, cam.eye.z], fog: globals.fog, fogp: globals.fogp, exp_stage: st.fog, hdr, tonemap: st.tonemap, on: fog_on };
+            self.particles.prepare(d, &vp, cam, aspect, hdr, &fu)
+        };
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -1459,6 +1467,7 @@ impl Renderer {
                     }
                 }
             }
+            self.particles.draw(&mut pass, &pfx);
         }
         if let Some(t) = timer {
             enc.write_timestamp(&t.qs, 3);
@@ -1504,6 +1513,19 @@ impl Renderer {
 
     /// Dibuja varias instancias (cada una con su matriz de modelo) con el entorno `env`.
     /// Opacas primero, luego mezcla alfa de atrás adelante y aditivas. Devuelve RGBA8 (sRGB) de `w`x`h`.
+    /// Fija los lotes de partículas que se dibujan en cada fotograma (billboards con profundidad, tras los transparentes).
+    /// Persisten hasta [`Renderer::clear_particles`] o una nueva llamada.
+    pub fn set_particles(&self, batches: Vec<ParticleBatch>) {
+        self.particles.set(batches);
+    }
+    pub fn clear_particles(&self) {
+        self.particles.clear();
+    }
+    /// Sube una textura RGBA8 (sRGB, `w*h*4` bytes) para partículas; puede ser un atlas.
+    pub fn upload_particle_texture(&self, rgba: &[u8], w: u32, h: u32) -> Result<ParticleTexture, String> {
+        self.particles.upload_texture(&self.device, &self.queue, rgba, w, h)
+    }
+
     pub fn render_scene(&self, insts: &[Instance], env: &Env, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
         self.render_scene_ex(insts, env, cam, w, h, &Extras::NONE)
     }
