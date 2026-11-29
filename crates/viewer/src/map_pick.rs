@@ -121,7 +121,7 @@ mod tests {
     use super::*;
 
     fn cam() -> Camera {
-        Camera { eye: Vec3::new(0.0, 0.0, 10.0), target: Vec3::ZERO, near: 0.1, far: 100.0, fov_y: 60f32.to_radians() }
+        Camera { eye: Vec3::new(0.0, 0.0, 10.0), target: Vec3::ZERO, near: 0.1, far: 100.0, fov_y: 60f32.to_radians(), projection: Default::default(), roll: 0.0 }
     }
 
     #[test]

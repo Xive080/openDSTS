@@ -1,7 +1,8 @@
 //! Crate `viewer`: base común de los visores del motor (modelos, mapas y guiones de eventos).
 //!
 //! * [`cli`]: línea de órdenes (`viewer FICHERO [banderas]`; el modo sale de la extensión).
-//! * [`camera`]: cámara orbital y libre, encuadre por AABB (funciones puras).
+//! * [`camera`]: cámara orbital y libre, encuadre por AABB (funciones puras). Los visores usan además el crate `camera`
+//!   (importado como `engine_camera`): zonas de cámara de los mapas (`map::cam`) y vistas de modelos (`model::cam`).
 //! * [`input`]: entrada de un fotograma y guion `--script` (teclas, ratón, rueda, clic).
 //! * [`panel`]: panel lateral de modo inmediato sobre el crate `ui` (pestañas, casillas, deslizadores, listas, botones).
 //! * [`viewer`]: trait [`viewer::Viewer`] (cámara inicial, `camera_hint`, peticiones de cámara, recarga con renderizador),

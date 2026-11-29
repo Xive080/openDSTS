@@ -158,8 +158,12 @@ impl Shell {
         }
         let keys_off = inp.without_keys();
         let vin = if editing { &keys_off } else { &*inp };
-        self.rig.update(dt, vin, size.1);
-        self.viewer.camera_hint(&self.rig.camera(), size);
+        let overridden = self.viewer.camera_override().is_some();
+        if !overridden {
+            self.rig.update(dt, vin, size.1);
+        }
+        let cam = self.viewer.camera_override().unwrap_or_else(|| self.rig.camera());
+        self.viewer.camera_hint(&cam, size);
         self.viewer.update(dt, vin);
         if let Some(req) = self.viewer.take_camera_request() {
             self.rig.apply_request(req);
@@ -214,7 +218,7 @@ impl Shell {
 
     /// Compone el fotograma y llama a `f(renderer, instancias, entorno, cámara, extras)` para pintarlo.
     pub fn render<R>(&mut self, r: &mut Renderer, (w, h): (u32, u32), f: impl FnOnce(&Renderer, &[Instance], &Env, &Camera, &Extras) -> R) -> R {
-        let cam = self.rig.camera();
+        let cam = self.viewer.camera_override().unwrap_or_else(|| self.rig.camera());
         self.viewer.camera_hint(&cam, (w, h));
         let bounds = self.viewer.bounds();
         let focus = bounds.map_or(Vec3::ZERO, |(lo, hi)| (lo + hi) * 0.5);

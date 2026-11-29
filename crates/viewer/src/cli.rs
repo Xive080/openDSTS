@@ -14,9 +14,9 @@ use std::path::PathBuf;
 pub const FLAGS: &[&str] = &[
     "--help", "--headless", "--screenshot", "--size", "--script", "--frames", "--no-panel", "--no-grid", "--no-axes", "--ui-font", "--ui-theme", "--gamedata", "--tab",
     // modelos
-    "--clip", "--time", "--speed", "--pause", "--play", "--debug", "--light", "--bg", "--col", "--turntable", "--ab", "--compare",
+    "--clip", "--time", "--speed", "--pause", "--play", "--debug", "--light", "--bg", "--col", "--turntable", "--ab", "--compare", "--cam-mode", "--cam-ortho",
     // mapas
-    "--report", "--select", "--hide", "--show", "--measure", "--player", "--find-gaps",
+    "--report", "--select", "--hide", "--show", "--measure", "--player", "--find-gaps", "--cam-zone", "--cam-view",
     // eventos
     "--set", "--item", "--slots", "--break", "--trigger", "--run", "--answer", "--steps", "--edit", "--cmd-sel", "--cmd-text",
 ];
@@ -63,14 +63,18 @@ MODELOS (.glb .gltf .obj)
   --turntable            gira el modelo
   --ab ab|a|b            con --compare: que lado se ve
   --compare OTRO.glb     segundo modelo para comparar A/B
+  --cam-mode MODO        camara: orbital|frontal|lateral|isometrico (alias de orbit, front, side, iso)
+  --cam-ortho [ALTO]     proyeccion ortografica con ese alto visible en m (sin valor, el del modelo)
 
 MAPAS (.dmap)
   --report F.txt         escribe el informe de validacion y sigue
   --select NOMBRE        selecciona una entidad
-  --hide CAPAS | --show CAPAS    capas separadas por comas: models terrain water fog sky light collision lights triggers spawns sound labels props
+  --hide CAPAS | --show CAPAS    capas separadas por comas: models terrain water fog sky light collision lights triggers spawns sound labels props cameras
   --measure A,B          mide la distancia entre dos entidades
   --player [NOMBRE|x,y,z]        coloca la capsula del jugador
   --find-gaps [PASO]     busca huecos con rayos en cuadricula
+  --cam-zone NOMBRE      selecciona una zona de camara (prop camera) y enciende su capa (cameras)
+  --cam-view NOMBRE      vista previa «desde la camara» de la zona (con --frames 120 se ve la transicion entera)
 
 EVENTOS (.ev)
   --set k=v,k=v          variables iniciales (numeros, true/false o texto)

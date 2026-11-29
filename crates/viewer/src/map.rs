@@ -24,12 +24,22 @@
 //!   y, con `reload` (que recibe el renderizador), los modelos, el terreno, las luces glTF y las mallas de colisión.
 //!   La cámara y la selección (por nombre) se conservan.
 //!
-//! Banderas (detrás del mapa): `--report F.txt`, `--tab mundo|datos|entidad|jugador|informe` (o su número desde 0), `--select NOMBRE`,
-//! `--hide capa,capa` (models terrain water fog sky light collision lights triggers spawns sound labels props),
+//! * Zonas de cámara (pestaña «Camaras», capa `cameras`; formato y comprobaciones en [`cam`]): cada entidad con
+//!   `prop camera ...` se dibuja como tronco de visión (o caja si es ortográfica), flecha de mirada, caja del trigger
+//!   y etiqueta `nombre [modo] prio N` (la seleccionada en naranja). «Ver desde la camara» (o `--cam-view`) hace una
+//!   transición `camera::CameraRig` desde la vista actual hasta el modo de la zona con su `camera_blend`; se sale con
+//!   Esc o con el botón y la cámara libre queda intacta. El panel lista las zonas con sus propiedades y avisos
+//!   (sin modo, modo desconocido, props mal escritas, solape con la misma prioridad, cámara dentro de una pared por
+//!   raycast). Los avisos también van a «Informe» y `--report` añade la sección «Zonas de camara».
+//!
+//! Banderas (detrás del mapa): `--cam-zone NOMBRE`, `--cam-view NOMBRE`, `--report F.txt`, `--tab mundo|datos|entidad|jugador|informe|camaras` (o su número desde 0), `--select NOMBRE`,
+//! `--hide capa,capa` (models terrain water fog sky light collision lights triggers spawns sound labels props cameras),
 //! `--measure A,B`, `--player [NOMBRE|x,y,z]`, `--find-gaps [PASO]`.
 //! El jugador (cápsula) se mueve con las flechas relativas a la cámara (arriba = hacia donde mira) y salta con espacio;
 //! el espacio ya no mueve la cámara libre (E/Q suben y bajan; Ctrl también baja).
 
+#[path = "map_cam.rs"]
+pub mod cam;
 #[path = "map_check.rs"]
 pub mod check;
 #[path = "map_pick.rs"]
@@ -50,10 +60,12 @@ use std::time::SystemTime;
 use world::math::Vec3 as MV;
 use world::{Entity, Kind, Shape, World};
 
-const TABS: [&str; 5] = ["Mundo", "Datos", "Entidad", "Jugador", "Informe"];
+const TABS: [&str; 6] = ["Mundo", "Datos", "Entidad", "Jugador", "Informe", "Camaras"];
+/// Rótulos cortos del panel (seis pestañas no caben con los nombres largos); `--tab` acepta ambos.
+const TABS_SHORT: [&str; 6] = ["Mun", "Dat", "Ent", "Jug", "Inf", "Cam"];
 /// Nombres de capa para `--hide`.
 #[cfg(test)]
-const LAYER_NAMES: [&str; 13] = ["models", "terrain", "water", "fog", "sky", "light", "collision", "lights", "triggers", "spawns", "sound", "labels", "props"];
+const LAYER_NAMES: [&str; 14] = ["models", "terrain", "water", "fog", "sky", "light", "collision", "lights", "triggers", "spawns", "sound", "labels", "props", "cameras"];
 /// Tope de triángulos dibujados como aristas por cada tipo de colisión.
 /// Caracteres que caben en una línea del panel.
 const DIM_W: usize = 17;
@@ -89,10 +101,12 @@ pub struct Layers {
     pub sound: bool,
     pub labels: bool,
     pub props: bool,
+    /// Zonas de cámara (tronco de visión, flecha de mirada y etiqueta).
+    pub cameras: bool,
 }
 impl Default for Layers {
     fn default() -> Self {
-        Layers { models: true, terrain: true, water: true, fog: true, sky: true, light: true, collision: false, lights: false, triggers: false, spawns: false, sound: false, labels: false, props: false }
+        Layers { models: true, terrain: true, water: true, fog: true, sky: true, light: true, collision: false, lights: false, triggers: false, spawns: false, sound: false, labels: false, props: false, cameras: false }
     }
 }
 impl Layers {
@@ -112,6 +126,7 @@ impl Layers {
             "sound" => &mut self.sound,
             "labels" => &mut self.labels,
             "props" => &mut self.props,
+            "cameras" => &mut self.cameras,
             _ => return None,
         })
     }
@@ -159,6 +174,13 @@ struct Derived {
     spawns: Vec<(String, Vec3, f32)>,
     emitters: Vec<Emitter>,
     props: Vec<(String, Mat4)>,
+    zones: Vec<cam::Zone>,
+}
+
+/// Vista previa «desde la cámara» de una zona: un `CameraRig` que viaja desde la vista actual al modo de la zona.
+struct Preview {
+    rig: engine_camera::CameraRig,
+    zone: usize,
 }
 
 struct Player {
@@ -223,6 +245,14 @@ pub struct MapViewer {
     save_block: Option<String>,
     save_msg: String,
     spawn_i: usize,
+    /// Poses estables de las zonas de cámara (misma posición que `d.zones`); se rehacen al validar.
+    zone_poses: Vec<Option<engine_camera::CameraPose>>,
+    cam_issues: Vec<Issue>,
+    zone_sel: usize,
+    zone_list: ListState,
+    preview: Option<Preview>,
+    /// Zona (por nombre) cuya vista previa pide `--cam-view`; se arranca en el primer `update` con cámara conocida.
+    pending_preview: Option<String>,
 }
 
 fn entity_mat(w: &World, e: &Entity, scene: Option<&MapScene>) -> Mat4 {
@@ -266,6 +296,8 @@ fn derive(w: &World, scene: Option<&MapScene>, from_world_lights: bool) -> Deriv
             Kind::Model { .. } | Kind::Custom { .. } => d.props.push((e.name.clone(), x)),
             Kind::Collider(_) => {}
         }
+        let resolve = |n: &str| w.entities.iter().find(|o| o.name == n).map(|o| entity_mat(w, o, scene).w_axis.truncate());
+        d.zones.extend(cam::Zone::from_entity(e, &x, &resolve));
         if let Some(s) = e.prop("sound") {
             d.emitters.push(Emitter { name: e.name.clone(), pos, sound: s.to_string(), min: e.prop_f32("sound_min").unwrap_or(1.0).max(0.0), max: e.prop_f32("sound_max").unwrap_or(50.0) });
         }
@@ -424,6 +456,12 @@ impl MapViewer {
     fn revalidate(&mut self) {
         let spawns: Vec<(String, MV)> = self.d.spawns.iter().map(|(n, p, _)| (n.clone(), m(*p))).collect();
         let warnings: Vec<String> = self.scene.as_ref().map(|s| s.warnings.clone()).unwrap_or_default();
+        let col = self.col.as_ref().map(|c| c as &dyn TriSource);
+        self.cam_issues = cam::check(&self.d.zones, col);
+        self.zone_poses = self.d.zones.iter().map(|z| match col {
+            Some(c) => z.pose(&cam::MapCollider(c)),
+            None => z.pose(&engine_camera::NoCollider),
+        }).collect();
         self.issues = check::validate(&CheckInput {
             world: &self.world,
             base: &self.base,
@@ -434,11 +472,65 @@ impl MapViewer {
             warnings: &warnings,
             spawns: &spawns,
         });
+        self.issues.extend(self.cam_issues.iter().cloned());
+        self.issues.sort_by_key(|i| i.sev);
     }
 
     /// Texto del informe de validación.
     pub fn report_text(&self) -> String {
-        check::report(&self.world.name, &self.issues)
+        format!("{}\n{}", check::report(&self.world.name, &self.issues), cam::report_section(&self.d.zones))
+    }
+
+    /// Zonas de cámara del mapa.
+    pub fn zones(&self) -> &[cam::Zone] {
+        &self.d.zones
+    }
+
+    /// ¿Hay una vista previa «desde la cámara» en marcha? Devuelve el nombre de la zona.
+    pub fn previewing(&self) -> Option<&str> {
+        self.preview.as_ref().and_then(|p| self.d.zones.get(p.zone)).map(|z| z.name.as_str())
+    }
+
+    /// Empieza la vista previa de la zona `i`: transición suave (o corte con `camera_blend 0`) desde la vista actual.
+    pub fn start_preview(&mut self, i: usize) -> Result<(), String> {
+        let z = self.d.zones.get(i).ok_or("no hay esa zona")?;
+        let mode = z.build_mode().ok_or_else(|| format!("la zona `{}` no tiene un modo de camara valido", z.name))?;
+        let spec = if z.blend <= 0.0 { engine_camera::TransitionSpec::cut() } else { engine_camera::TransitionSpec::smooth(z.blend) };
+        let from = self.cam_hint.map(|c| c.0).unwrap_or(render::Camera::frame(Vec3::splat(-5.0), Vec3::splat(5.0), 0.6, 0.4));
+        let mut start = engine_camera::FixedZone::new(from.eye, from.target, from.fov_y);
+        start.near = from.near;
+        start.far = from.far;
+        let mut rig = engine_camera::CameraRig::new(Box::new(start));
+        let ctx = engine_camera::CameraCtx::at(z.feet(), &engine_camera::NoCollider);
+        rig.update(&ctx, 0.0);
+        rig.request(mode, spec);
+        self.zone_sel = i;
+        self.preview = Some(Preview { rig, zone: i });
+        Ok(())
+    }
+
+    /// Termina la vista previa (la cámara del visor no se movió).
+    pub fn stop_preview(&mut self) {
+        self.preview = None;
+    }
+
+    /// Avanza la vista previa `dt` s con el jugador del visor (si lo hay) o un objetivo quieto en el suelo de la zona.
+    fn step_preview(&mut self, dt: f32) {
+        let Some(pv) = &mut self.preview else { return };
+        let Some(z) = self.d.zones.get(pv.zone) else {
+            self.preview = None;
+            return;
+        };
+        let feet = self.player.as_ref().map_or_else(|| z.feet(), |p| g(p.c.pos));
+        let none = engine_camera::NoCollider;
+        let mapc = self.col.as_ref().map(|c| cam::MapCollider(c as &dyn TriSource));
+        let collider: &dyn engine_camera::CameraCollider = match &mapc {
+            Some(c) => c,
+            None => &none,
+        };
+        let mut ctx = engine_camera::CameraCtx::at(feet, collider);
+        ctx.time = self.time;
+        pv.rig.update(&ctx, dt);
     }
 
     /// Hallazgos actuales.
@@ -825,7 +917,7 @@ impl MapViewer {
                 }
             }
         }
-        crate::viewer::apply_tab_flag(cli, &mut self.tab, &TABS, &TABS);
+        crate::viewer::apply_tab_flag(cli, &mut self.tab, &TABS, &TABS_SHORT);
         if let Some(n) = cli.flag("--select") {
             if !self.select_name(&n) {
                 eprintln!("aviso: --select {n}: no hay entidad con ese nombre");
@@ -835,6 +927,19 @@ impl MapViewer {
             let mut it = ab.split(',').filter_map(|n| self.d.items.iter().find(|i| i.name == n.trim()).map(|i| i.pos));
             self.a = it.next();
             self.b = it.next();
+        }
+        if let Some(n) = cli.flag("--cam-zone") {
+            match self.d.zones.iter().position(|z| z.name == n || z.entity == n) {
+                Some(i) => {
+                    self.zone_sel = i;
+                    self.layers.cameras = true;
+                    self.cam_req = Some(self.frame_zone(i));
+                }
+                None => eprintln!("aviso: --cam-zone {n}: no hay zona de camara con ese nombre"),
+            }
+        }
+        if let Some(n) = cli.flag("--cam-view") {
+            self.pending_preview = Some(n);
         }
         if cli.has_flag("--player") {
             let target = cli.flag("--player").and_then(|s| {
@@ -848,6 +953,76 @@ impl MapViewer {
             let step = cli.flag("--find-gaps").and_then(|s| s.parse().ok()).unwrap_or(self.gap_step);
             let n = self.find_gaps(step);
             println!("huecos encontrados: {n}");
+        }
+    }
+}
+
+impl MapViewer {
+    /// Cámara libre que deja a la vista la caja de la zona y su cámara (desde arriba y algo hacia un lado).
+    fn frame_zone(&self, i: usize) -> crate::camera::CameraRequest {
+        let z = &self.d.zones[i];
+        let eye = self.zone_poses.get(i).copied().flatten().map_or(z.center, |p| p.eye);
+        let mid = (z.center + eye) * 0.5;
+        let size = (z.center - eye).length() * 0.5 + z.half.map_or(1.0, |h| h.max_element());
+        crate::camera::CameraRequest::look_at(mid, Vec3::new(0.5, 0.8, 1.0), (size * 3.4).max(10.0))
+    }
+
+    /// Pestaña «Camaras»: lista de zonas, propiedades, avisos del validador y «Ver desde la camara».
+    fn panel_cameras(&mut self, p: &mut Panel) {
+        p.checkbox("Zonas de camara", &mut self.layers.cameras);
+        let names: Vec<String> = self.d.zones.iter().map(|z| trunc(&format!("{} {} {}", z.priority, z.mode.or(z.effective_mode()).unwrap_or("?"), z.name), 20)).collect();
+        if names.is_empty() {
+            p.dim_label("Sin zonas (prop camera)");
+            return;
+        }
+        self.zone_sel = self.zone_sel.min(names.len() - 1);
+        self.zone_list.selected = self.zone_sel;
+        if p.list(&names, &mut self.zone_list, 6) != ListEvent::None {
+            self.zone_sel = self.zone_list.selected.min(names.len() - 1);
+        }
+        let i = self.zone_sel;
+        let z = self.d.zones[i].clone();
+        if self.preview.is_some() {
+            if p.button("Salir de la vista (Esc)") {
+                self.stop_preview();
+            }
+            if let Some(pv) = &self.preview {
+                match pv.rig.transition_progress() {
+                    Some(k) => p.dim_label(&format!("transicion {:.0}%", k * 100.0)),
+                    None => p.dim_label("viendo desde la zona"),
+                }
+            }
+        } else if p.button("Ver desde la camara") {
+            if let Err(e) = self.start_preview(i) {
+                self.save_msg = e;
+            }
+        }
+        if p.button("Ir a la zona") {
+            self.cam_req = Some(self.frame_zone(i));
+        }
+        p.separator();
+        p.dim_label(&format!("entidad {}", trunc(&z.entity, 11)));
+        p.dim_label(&format!("modo {} prio {}", z.mode.map(str::to_string).or_else(|| z.mode_raw.clone().map(|r| format!("{r}?"))).unwrap_or_else(|| "(falta)".into()), z.priority));
+        p.dim_label(&format!("blend {:.2}s fov {}", z.blend, z.fov.map_or("-".to_string(), |v| format!("{v:.0}"))));
+        if let Some(o) = z.ortho {
+            p.dim_label(&format!("ortografica {o:.1} m"));
+        }
+        if let Some(v) = z.pos {
+            p.dim_label(&format!("pos {}", fmt1(v)));
+        }
+        if let Some(v) = z.target {
+            p.dim_label(&format!("mira {}", fmt1(v)));
+        }
+        p.separator();
+        let mine: Vec<&Issue> = self.cam_issues.iter().filter(|x| x.entity.as_deref() == Some(z.entity.as_str())).collect();
+        if mine.is_empty() {
+            p.dim_label("Sin avisos");
+        }
+        for x in mine {
+            p.label(x.sev.tag());
+            for c in wrap(&x.msg, DIM_W).into_iter().take(12) {
+                p.dim_label(&c);
+            }
         }
     }
 }
@@ -871,6 +1046,9 @@ impl Viewer for MapViewer {
     }
     fn take_camera_request(&mut self) -> Option<crate::camera::CameraRequest> {
         self.cam_req.take()
+    }
+    fn camera_override(&self) -> Option<render::Camera> {
+        self.preview.as_ref().map(|p| p.rig.render_camera())
     }
     fn wants_reload(&self) -> bool {
         self.geom_dirty
@@ -927,6 +1105,20 @@ impl Viewer for MapViewer {
                 }
             }
         }
+        if let Some(n) = self.pending_preview.take() {
+            match self.d.zones.iter().position(|z| z.name == n || z.entity == n) {
+                Some(i) => {
+                    if let Err(e) = self.start_preview(i) {
+                        eprintln!("aviso: --cam-view {n}: {e}");
+                    }
+                }
+                None => eprintln!("aviso: --cam-view {n}: no hay zona de camara con ese nombre"),
+            }
+        }
+        if self.preview.is_some() && input.was_pressed("escape") {
+            self.stop_preview();
+        }
+        self.step_preview(dt);
         let low = self.bounds.map_or(-100.0, |b| b.0.y) - 30.0;
         let Some(pl) = &mut self.player else { return };
         let ax = |p: &str, n: &str| input.held(p) as i32 as f32 - input.held(n) as i32 as f32;
@@ -1062,6 +1254,35 @@ impl Viewer for MapViewer {
                 }
             }
         }
+        if ly.cameras || self.preview.is_some() {
+            let aspect = self.cam_hint.map_or(16.0 / 9.0, |(_, s)| s.0 as f32 / s.1.max(1) as f32);
+            for (i, z) in self.d.zones.iter().enumerate() {
+                let sel = i == self.zone_sel;
+                let col = if sel { ORANGE } else { [0.8, 0.4, 1.0, 1.0] };
+                for (a, b) in z.box_edges() {
+                    dbg.line(a, b, [col[0] * 0.6, col[1] * 0.6, col[2] * 0.6, 1.0]);
+                }
+                let name = |extra: &str| format!("{}{} [{}] prio {}{extra}", if sel { "> " } else { "" }, z.name, z.mode.or(z.effective_mode()).unwrap_or("?"), z.priority);
+                if self.preview.as_ref().is_some_and(|p| p.zone == i) {
+                    continue; // la zona que se está viendo no dibuja su propio tronco (taparía la vista)
+                }
+                match self.zone_poses.get(i).copied().flatten() {
+                    Some(p) => {
+                        for (a, b) in cam::frustum_lines(&p, aspect, p.distance().clamp(2.0, 8.0)) {
+                            dbg.line(a, b, col);
+                        }
+                        let f = p.forward();
+                        dbg.arrow(p.eye, p.eye + f * (p.distance().clamp(1.5, 6.0) * 0.8), YELLOW);
+                        dbg.cross(p.target, 0.25, col);
+                        if z.half.is_some() {
+                            dbg.line(z.center, p.eye, [col[0], col[1], col[2], 0.5]);
+                        }
+                        label(p.eye + Vec3::Y * 0.4, name(""), col);
+                    }
+                    None => label(z.center + Vec3::Y * (z.half.map_or(0.0, |h| h.y) + 0.4), name(" (sin camara)"), RED),
+                }
+            }
+        }
         if let Some(it) = self.selected.and_then(|i| self.d.items.get(i)) {
             dbg.cross(it.pos, 0.6, WHITE);
             dbg.circle(it.pos, Vec3::Y, 0.8, 24, WHITE);
@@ -1121,7 +1342,7 @@ impl Viewer for MapViewer {
     }
 
     fn panel(&mut self, p: &mut Panel) {
-        p.tabs(&TABS, &mut self.tab);
+        p.tabs(&TABS_SHORT, &mut self.tab);
         let ly = &mut self.layers;
         match self.tab {
             0 => {
@@ -1151,9 +1372,11 @@ impl Viewer for MapViewer {
                 p.checkbox("Sonido", &mut ly.sound);
                 p.checkbox("Etiquetas", &mut ly.labels);
                 p.checkbox("Props", &mut ly.props);
+                p.checkbox("Camaras", &mut ly.cameras);
                 p.separator();
                 p.dim_label(&format!("{} luces {} triggers", self.d.lights.len(), self.d.triggers.len()));
                 p.dim_label(&format!("{} spawns {} emisores", self.d.spawns.len(), self.d.emitters.len()));
+                p.dim_label(&format!("{} zonas de camara", self.d.zones.len()));
             }
             2 => {
                 if p.text_field("Buscar", &mut self.filter) {
@@ -1305,6 +1528,7 @@ impl Viewer for MapViewer {
                     p.dim_label("Sin huecos");
                 }
             }
+            5 => self.panel_cameras(p),
             _ => {
                 let e = self.issues.iter().filter(|i| i.sev == Sev::Error).count();
                 let w = self.issues.iter().filter(|i| i.sev == Sev::Warn).count();
@@ -1446,7 +1670,7 @@ mod tests {
     const INTER: &str = "dmap 1\nname inter\nsky 0.5 0.6 0.8\n\nentity suelo custom proc:box\n  pos 0 -1 0\n  prop args 24 1 24 0.4 0.5 0.4\n\nentity inicio spawn\n  pos 0 0 0\n\nentity farol light point\n  pos 3 3 0\n  color 1 0.8 0.5\n  intensity 6\n  radius 9\n\nentity zona trigger\n  pos -4 1 0\n  half 1.5 1 1.5\n  event abrir\n\nentity hijo spawn\n  parent inicio\n  pos 1 0 0\n";
 
     fn cam() -> render::Camera {
-        render::Camera { eye: Vec3::new(0.0, 6.0, 12.0), target: Vec3::ZERO, near: 0.1, far: 500.0, fov_y: 60f32.to_radians() }
+        render::Camera { eye: Vec3::new(0.0, 6.0, 12.0), target: Vec3::ZERO, near: 0.1, far: 500.0, fov_y: 60f32.to_radians(), projection: Default::default(), roll: 0.0 }
     }
     fn px(p: Vec3) -> (f32, f32) {
         let q = cam().view_proj(800.0 / 600.0).project_point3(p);
@@ -1626,5 +1850,47 @@ mod tests {
         }
         let d = v.player_pos().unwrap() - p1;
         assert!(d.z > 1.0 && d.x.abs() < 0.2, "{d:?}");
+    }
+
+    const ZONAS: &str = "dmap 1\nname z\n\nentity za trigger\n  pos 0 1 0\n  half 2 1 2\n  event e\n  prop camera sala\n  prop camera_mode fixed\n  prop camera_pos 0 4 9\n  prop camera_target 0 1 0\n  prop camera_blend 0.5\n\nentity zb trigger\n  pos 1 1 0\n  half 2 1 2\n  event e\n  prop camera otra\n  prop camera_mode side\n";
+
+    #[test]
+    fn las_zonas_se_derivan_validan_y_salen_en_el_informe() {
+        let (_, v) = inter("zonas", ZONAS);
+        assert_eq!(v.zones().len(), 2);
+        assert!(v.issues().iter().any(|i| i.msg.contains("solapa con")), "{:?}", v.issues());
+        let t = v.report_text();
+        assert!(t.contains("Zonas de camara: 2") && t.contains("sala") && t.contains("blend=0.50s"), "{t}");
+        assert_eq!(v.zone_poses.iter().flatten().count(), 2, "las dos tienen pose");
+    }
+
+    #[test]
+    fn la_vista_previa_viaja_a_la_zona_y_escape_sale() {
+        let (_, mut v) = inter("previa", ZONAS);
+        assert!(v.camera_override().is_none());
+        let from = cam();
+        v.camera_hint(&from, (960, 540));
+        v.start_preview(0).unwrap();
+        assert_eq!(v.previewing(), Some("sala"));
+        let inp = FrameInput::default();
+        v.update(0.0, &inp);
+        let c0 = v.camera_override().unwrap();
+        assert!((c0.eye - from.eye).length() < 0.05, "empieza donde estaba la cámara");
+        for _ in 0..10 {
+            v.update(1.0 / 60.0, &inp);
+        }
+        let mid = v.camera_override().unwrap();
+        assert!((mid.eye - c0.eye).length() > 0.01 && (mid.eye - Vec3::new(0.0, 4.0, 9.0)).length() > 0.5, "va a mitad de camino");
+        for _ in 0..60 {
+            v.update(1.0 / 60.0, &inp);
+        }
+        let end = v.camera_override().unwrap();
+        assert!((end.eye - Vec3::new(0.0, 4.0, 9.0)).length() < 1e-2, "{:?}", end.eye);
+        let mut esc = FrameInput::default();
+        esc.pressed.push("escape".into());
+        v.update(1.0 / 60.0, &esc);
+        assert!(v.camera_override().is_none() && v.previewing().is_none());
+        let (_, mut sin) = inter("sinmodo", "dmap 1\nname z\n\nentity z trigger\n  half 1 1 1\n  event e\n  prop camera_mode volador\n");
+        assert!(sin.start_preview(0).is_err(), "modo desconocido: no hay vista");
     }
 }

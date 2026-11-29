@@ -72,7 +72,7 @@ impl Orbit {
         self.target + dir_from(self.yaw, self.pitch) * self.dist
     }
     pub fn camera(&self) -> Camera {
-        Camera { eye: self.eye(), target: self.target, near: (self.dist * 0.01).max(1e-3), far: self.dist * 50.0 + 100.0, fov_y: self.fov_y }
+        Camera { eye: self.eye(), target: self.target, near: (self.dist * 0.01).max(1e-3), far: self.dist * 50.0 + 100.0, fov_y: self.fov_y, projection: Default::default(), roll: 0.0 }
     }
     /// Órbita equivalente a una cámara (mismo ojo y dirección), con el objetivo a su distancia actual.
     pub fn from_camera(c: &Camera) -> Orbit {
@@ -122,7 +122,7 @@ impl FreeCam {
         self.pos += v * self.speed * if fast { 4.0 } else { 1.0 } * dt;
     }
     pub fn camera(&self) -> Camera {
-        Camera { eye: self.pos, target: self.pos + self.forward(), near: 0.05, far: 4000.0, fov_y: self.fov_y }
+        Camera { eye: self.pos, target: self.pos + self.forward(), near: 0.05, far: 4000.0, fov_y: self.fov_y, projection: Default::default(), roll: 0.0 }
     }
     pub fn from_camera(c: &Camera) -> FreeCam {
         let f = (c.target - c.eye).normalize_or_zero();

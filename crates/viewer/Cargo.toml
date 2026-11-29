@@ -11,6 +11,7 @@ input = { path = "../input", default-features = false }
 gltf = { path = "../gltf" }
 world = { path = "../world" }
 collide = { path = "../collide" }
+engine_camera = { package = "camera", path = "../camera" }
 events = { path = "../events" }
 state = { path = "../state" }
 glam = "0.29"

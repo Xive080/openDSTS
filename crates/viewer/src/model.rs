@@ -6,6 +6,8 @@
 //!   reproducir/pausa/espacio, velocidad, bucle, un fotograma adelante/atrás), **Vista** (esqueleto y nombres, normales,
 //!   tangentes, caja y esfera, ejes, reglas en metros, alambre, solo colisión `COL_*`, iluminación del motor/estudio/neutra,
 //!   fondo, plato giratorio), **Stats** ([`stats`]) y **A/B**.
+//! * Cámara (Vista > Camara, [`cam`]): orbital (la libre del shell), frontal, lateral e isométrica, con o sin ortográfica,
+//!   por transición suave con `camera::CameraRig`. Banderas `--cam-mode` y `--cam-ortho [ALTO]`.
 //! * Comparar A/B: `viewer a.glb --compare b.glb` coloca ambos lado a lado con UNA cámara compartida (la sincronía de cámara
 //!   es por construcción) y la misma línea de tiempo (por nombre de clip o índice; opcionalmente por fase). Muestra la
 //!   diferencia de AABB y de recuentos.
@@ -15,6 +17,8 @@
 //!   Ejemplo: `viewer m.glb --headless --screenshot o.png --debug skeleton,names --clip Bend --time 1`.
 
 use crate::camera::CameraKind;
+#[path = "model_cam.rs"]
+pub mod cam;
 use crate::input::FrameInput;
 use pose::PosedPrim;
 use stats::{fmt_bytes, Stats, StatsDiff};
@@ -117,6 +121,9 @@ pub struct ModelViewer {
     ab_view: usize,
     stats_doc: usize,
     file: String,
+    /// Vista elegida (orbital/frontal/lateral/isométrica) y su transición; `cam_hint` es la última cámara del shell.
+    view: cam::ModelCam,
+    cam_hint: Option<render::Camera>,
 }
 
 impl Default for ModelViewer {
@@ -125,7 +132,7 @@ impl Default for ModelViewer {
             docs: Vec::new(), tab: 0, sub_data: 0, sub_view: 0, lists: Default::default(), clip: 0, time: 0.0, playing: true, speed: 1.0, looping: true,
             by_phase: false, prev_space: false, skeleton: false, names: false, normals: false, tangents: false, aabb: false, sphere: false, axes: false,
             ruler: false, wire: false, solid: true, normal_len: 0.08, light: 0, bg: 0.18, bg_sky: true, col: ColMode::Hide, turntable: false, yaw: 0.0,
-            ab_view: 0, stats_doc: 0, file: String::new(),
+            ab_view: 0, stats_doc: 0, file: String::new(), view: Default::default(), cam_hint: None,
         }
     }
 }
@@ -246,6 +253,19 @@ impl ModelViewer {
     }
 
     fn apply_cli(&mut self, cli: &crate::cli::Cli) -> Result<(), String> {
+        if let Some(m) = cli.flag("--cam-mode") {
+            self.view.mode = cam::ViewMode::parse(&m).ok_or(format!("--cam-mode {m}: use orbital, frontal, lateral o isometrico"))?;
+            self.tab = 2;
+            self.sub_view = 2;
+        }
+        if cli.has_flag("--cam-ortho") {
+            self.view.ortho = true;
+            if let Some(h) = cli.flag("--cam-ortho") {
+                if !h.starts_with("--") {
+                    self.view.ortho_height = Some(h.parse::<f32>().map_err(|_| format!("--cam-ortho {h}: numero invalido"))?);
+                }
+            }
+        }
         if let Some(c) = cli.flag("--clip") {
             self.clip = match c.parse::<usize>() {
                 Ok(n) => n + 1,
@@ -517,8 +537,18 @@ impl ModelViewer {
     }
 
     fn panel_view(&mut self, p: &mut Panel) {
-        p.tabs(&["Debug", "Escena"], &mut self.sub_view);
-        if self.sub_view == 0 {
+        p.tabs(&["Debug", "Escena", "Camara"], &mut self.sub_view);
+        if self.sub_view == 2 {
+            let mut i = self.view.mode.index();
+            if p.tabs(&cam::ViewMode::LABELS, &mut i) {
+                self.view.mode = cam::ViewMode::ALL[i];
+            }
+            p.checkbox("Ortografica", &mut self.view.ortho);
+            p.dim_label(if self.view.mode == cam::ViewMode::Orbital { "Raton: camara libre" } else { "Vista fija (Orbital la suelta)" });
+            if self.view.in_transition() {
+                p.dim_label("transicion...");
+            }
+        } else if self.sub_view == 0 {
             p.checkbox("Esqueleto", &mut self.skeleton);
             p.checkbox("Nombres de huesos", &mut self.names);
             p.checkbox("Normales", &mut self.normals);
@@ -615,6 +645,14 @@ impl Viewer for ModelViewer {
         }
         (lo.x <= hi.x).then_some((lo, hi))
     }
+    fn camera_hint(&mut self, cam: &render::Camera, _size: (u32, u32)) {
+        if self.view.camera().is_none() {
+            self.cam_hint = Some(*cam);
+        }
+    }
+    fn camera_override(&self) -> Option<render::Camera> {
+        self.view.camera()
+    }
     fn load(&mut self, ctx: &mut LoadCtx, path: &Path) -> Result<(), String> {
         self.file = path.display().to_string();
         self.docs.push(Doc::load(ctx.renderer, path)?);
@@ -631,6 +669,8 @@ impl Viewer for ModelViewer {
         Ok(())
     }
     fn update(&mut self, dt: f32, input: &FrameInput) {
+        let (b, from) = (self.bounds(), self.cam_hint);
+        self.view.update(dt, b, from.as_ref());
         let space = input.held("space");
         if space && !self.prev_space && self.duration() > 0.0 {
             self.playing = !self.playing;

@@ -2,6 +2,7 @@
 //!
 //! Cada visor (`model`, `map`, `events`) implementa [`Viewer`] en su propio módulo y solo ese módulo se toca para
 //! rellenarlo; `lib.rs` y `main.rs` ya los tienen registrados en [`default_registry`] con `Default`.
+//! `camera_override` deja a un visor imponer la cámara (vista previa de zonas de cámara, vistas del visor de modelos).
 //! El shell (módulo `shell`) se ocupa de la ventana, la cámara, el panel base, la rejilla/ejes y la captura.
 
 use crate::camera::{CameraKind, CameraRequest};
@@ -68,6 +69,11 @@ pub trait Viewer {
     fn camera_hint(&mut self, _cam: &Camera, _size: (u32, u32)) {}
     /// Petición de mover la cámara (teletransporte). El shell la recoge tras `update` y la aplica; devolverla la consume.
     fn take_camera_request(&mut self) -> Option<CameraRequest> {
+        None
+    }
+    /// Cámara que sustituye a la del shell mientras el visor la pida (vista previa «desde la cámara» de una zona). Con `Some`
+    /// el shell no mueve su cámara con la entrada y dibuja con esta; al volver a `None` retoma la suya intacta.
+    fn camera_override(&self) -> Option<Camera> {
         None
     }
     /// ¿Hay que rehacer lo que depende de la GPU (modelos, colisión)? El shell lo consulta tras `update` y, si es cierto,
