@@ -529,7 +529,11 @@ impl Session {
         let tr: Option<settings::screen::Tr> = self.i18n.as_ref().map(|i| std::rc::Rc::new(i.clone()) as settings::screen::Tr);
         #[cfg(not(feature = "i18n"))]
         let tr: Option<settings::screen::Tr> = None;
-        let (o, warns) = app::options_glue::OptionsGlue::load(&p, &langs, tr);
+        let (mut o, warns) = app::options_glue::OptionsGlue::load(&p, &langs, tr);
+        #[cfg(feature = "i18n")]
+        if let Some(i) = self.i18n.clone() {
+            o = o.with_lang(std::rc::Rc::new(move || i.active()));
+        }
         for w in warns {
             println!("AVISO: {w}");
         }
@@ -538,6 +542,11 @@ impl Session {
         }
         // `--lang` manda sobre el idioma guardado en el arranque
         let all: Vec<String> = o.settings.borrow().schema().defs().iter().map(|d| d.key.clone()).filter(|k| !(k == "game.language" && opt(args, "--lang").is_some())).collect();
+        if let Some(n) = opt(args, "--ui-screen") {
+            if !o.open_demo(&n) {
+                println!("AVISO: --ui-screen {n}: use main, pause, inventory, save o load");
+            }
+        }
         self.opts = Some(o);
         self.apply_settings(&all);
         self.controls_dirty = true;

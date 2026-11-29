@@ -2413,6 +2413,7 @@ dependencies = [
  "ab_glyph",
  "events",
  "glam",
+ "i18n",
  "input",
  "render",
  "state",

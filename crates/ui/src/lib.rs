@@ -29,6 +29,7 @@ pub mod host;
 pub mod menu;
 pub mod screens;
 pub mod text;
+pub mod tr;
 pub mod theme;
 
 pub use atlas::{Atlas, GlyphSlot, Sprite};
@@ -40,4 +41,6 @@ pub use dialog::{DialogBox, DialogEvent};
 pub use hud::{BarMax, Hud, HudElement, HudKind};
 pub use host::{GameCommands, UiHost, UiHostHandle};
 pub use menu::{Menu, MenuEvent, MenuItem};
+pub use tr::{tr_or, Tr, UiText};
+pub use screens::{main_menu_tr, pause_menu_tr};
 pub use screens::{main_menu, pause_menu, GameCtx, InventoryScreen, MenuScreen, SaveEnv, Screen, ScreenStack, SlotMode, SlotsScreen, Transition};

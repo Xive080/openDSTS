@@ -22,6 +22,7 @@ pub struct OptionsGlue {
     pub path: PathBuf,
     feed: CaptureFeed,
     tr: Tr,
+    lang: Rc<dyn Fn() -> String>,
     stack: ScreenStack,
     store: Store,
     inv: Inventory,
@@ -35,7 +36,32 @@ impl OptionsGlue {
         let schema = Schema::standard(&BUSES, &[], languages);
         let (st, warns) = Settings::load_or_default(std::path::Path::new(path), schema, input::ActionMap::standard(), 1, &[]);
         let settings: SharedSettings = Rc::new(RefCell::new(st));
-        (OptionsGlue { settings, path: PathBuf::from(path), feed: CaptureFeed::new(), tr: tr.unwrap_or_else(default_tr), stack: ScreenStack::new(), store: Store::new(), inv: Inventory::new() }, warns)
+        (OptionsGlue { settings, path: PathBuf::from(path), feed: CaptureFeed::new(), tr: tr.unwrap_or_else(default_tr), lang: Rc::new(String::new), stack: ScreenStack::new(), store: Store::new(), inv: Inventory::new() }, warns)
+    }
+    /// Sonda del idioma activo (p. ej. `I18n::active`): las pantallas genericas de `ui` rehacen sus textos al cambiar.
+    pub fn with_lang(mut self, f: Rc<dyn Fn() -> String>) -> OptionsGlue {
+        self.lang = f;
+        self
+    }
+    /// Traductor para las pantallas genericas de `ui` (`engine.ui.*`), sobre el mismo catalogo que las opciones.
+    pub fn ui_tr(&self) -> ui::Tr {
+        Rc::new(UiTr { tr: self.tr.clone(), lang: self.lang.clone() })
+    }
+    /// Abre una pantalla generica de `ui` (`main`, `pause`, `inventory`, `save`, `load`) para ensenarla (`--ui-screen`).
+    /// Devuelve `false` si el nombre no existe.
+    pub fn open_demo(&mut self, name: &str) -> bool {
+        let tr = Some(self.ui_tr());
+        let s: Box<dyn ui::Screen> = match name {
+            "main" => Box::new(ui::main_menu_tr("DEMO", tr)),
+            "pause" => Box::new(ui::pause_menu_tr(tr)),
+            "inventory" => Box::new(ui::InventoryScreen::new().with_tr(tr)),
+            "save" => Box::new(ui::SlotsScreen::new(ui::SlotMode::Save).with_tr(tr)),
+            "load" => Box::new(ui::SlotsScreen::new(ui::SlotMode::Load).with_tr(tr)),
+            _ => return false,
+        };
+        self.stack.clear();
+        self.stack.push(s);
+        true
     }
     pub fn is_open(&self) -> bool {
         !self.stack.is_empty()
@@ -99,5 +125,19 @@ mod tests {
         assert!(g.settings.borrow().is_default());
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("settings.bad"));
+    }
+}
+
+/// Adaptador de un `Translate` (catalogo del motor o `I18n` de la sesion) al trait minimo de `ui`.
+pub struct UiTr {
+    pub tr: Tr,
+    pub lang: Rc<dyn Fn() -> String>,
+}
+impl ui::UiText for UiTr {
+    fn get(&self, key: &str, args: &[(&str, &str)]) -> Option<String> {
+        self.tr.has(key).then(|| self.tr.text(key, args))
+    }
+    fn lang(&self) -> String {
+        (self.lang)()
     }
 }

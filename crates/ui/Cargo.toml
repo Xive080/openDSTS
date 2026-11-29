@@ -16,3 +16,4 @@ ab_glyph = "0.2"
 
 [dev-dependencies]
 glam = "0.29"
+i18n = { path = "../i18n" }
