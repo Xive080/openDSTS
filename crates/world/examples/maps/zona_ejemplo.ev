@@ -1,0 +1,8 @@
+# Eventos de la zona de ejemplo SINTETICA. Uso: app zona_ejemplo.dmap --events zona_ejemplo.ev
+define flag sala_vista false
+event entrada
+  when trigger entrar_sala
+  if flag sala_vista == false
+  set flag sala_vista true
+  say "Narrador" "Una sala vacia con un pilar metalico."
+  end

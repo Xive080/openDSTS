@@ -1,0 +1,39 @@
+dmap 1
+name zona_ejemplo
+camera 20 25 9 45 0 1 0
+sky 0.55 0.65 0.80
+fog 0.55 0.65 0.80 15 60 0.01
+sun 0.45 0.85 0.35 1.1
+ambient 0.62 0.68 0.76 0.34 0.32 0.26
+
+entity sala model ../models/sala_ejemplo.gltf
+
+entity inicio spawn
+  pos 0 0 2.5
+
+entity farol light point
+  pos 0 2.6 0
+  color 1 0.85 0.6
+  intensity 6
+  radius 9
+
+entity foco light spot
+  pos -3 2.8 -3
+  prop dir 1.5 -2.6 1.5
+  color 0.7 0.85 1
+  intensity 40
+  radius 10
+  angle 35
+  prop inner 18
+
+entity vista_sala trigger
+  pos 0 1.5 0
+  half 3.9 1.5 3.9
+  event entrar_sala
+  prop camera sala_fija
+  prop camera_mode fixed
+  prop camera_pos 0 2.7 4.5
+  prop camera_target 0 0.9 -1.5
+  prop camera_fov 55
+  prop camera_blend 0.6
+  prop camera_priority 1
