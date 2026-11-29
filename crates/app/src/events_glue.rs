@@ -19,6 +19,8 @@ use std::rc::Rc;
 
 /// Nombre de la sección de guardado del ejecutor de eventos.
 pub const SECTION: &str = "events";
+/// Nombre de la sección de guardado de la cámara.
+pub const CAMERA_SECTION: &str = "camera";
 
 /// Anfitrión que escribe en consola.
 pub struct LogHost;
@@ -70,6 +72,15 @@ impl EventGlue {
         g.script.apply_defines(&mut g.store)?;
         g.fire(WhenKind::Enter, map_name);
         Ok(g)
+    }
+    /// Une el estado de la cámara al guardado: la sección `camera` (modo, pila, zona, efectos). Se vuelve a llamar al
+    /// cambiar de mapa con la cámara nueva (la anterior deja de guardarse).
+    pub fn register_camera(&mut self, rig: Rc<RefCell<camera::CameraRig>>) {
+        let mut reg = Registry::new();
+        // el ejecutor primero; los nombres no chocan, así que no puede fallar
+        let _ = reg.register(SECTION, self.runner.clone());
+        let _ = reg.register(CAMERA_SECTION, rig);
+        self.registry = reg;
     }
     /// Dispara `when KIND NAME`.
     pub fn fire(&mut self, kind: WhenKind, name: &str) {

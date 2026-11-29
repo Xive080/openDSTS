@@ -550,7 +550,7 @@ fn captura_de_dialogo_con_opcion() {
     inv.add("moneda", 12).unwrap();
     hud.bind(&st, &inv);
     hud.notify("Objeto nuevo: llave");
-    let cam = Camera { eye: glam::Vec3::new(0.0, 1.0, 5.0), target: glam::Vec3::ZERO, near: 0.1, far: 100.0, fov_y: 1.0 };
+    let cam = Camera { eye: glam::Vec3::new(0.0, 1.0, 5.0), target: glam::Vec3::ZERO, near: 0.1, far: 100.0, fov_y: 1.0, projection: Default::default(), roll: 0.0 };
     let env = Env::default();
     let base = r.render_scene_ex(&[], &env, &cam, w, h, &Extras::NONE);
     let dir = std::env::var("UI_CAPTURE_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());

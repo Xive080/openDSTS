@@ -1,9 +1,14 @@
-//! Estado de juego: personaje (cápsula de `collide`), cámara en tercera persona o libre, triggers y respawn.
+//! Estado de juego: personaje (cápsula de `collide`), cámara (un [`CamDirector`] con el `CameraRig`: tercera persona por
+//! defecto, o primera, fija por zonas, lateral e isométrica) o cámara libre, triggers y respawn.
 //! No toca la GPU: se prueba con mallas de colisión construidas en código.
 
-use collide::{CollisionWorld, Controller, ControllerParams, InstancedColliders, Ray, TriMesh, TriSource};
+use crate::cam_glue::{CamDirector, CamOpts, MeshCollider};
+use camera::CameraCtx;
+use collide::{CollisionWorld, Controller, ControllerParams, InstancedColliders, TriMesh};
 use glam::{Mat4, Vec3};
 use render::map::MapTrigger;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Entrada de un fotograma. Ejes en [-1, 1].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -36,18 +41,19 @@ pub struct Game {
     spawn: Vec3,
     /// Orientación del personaje: el frente es (sin h, 0, cos h).
     pub heading: f32,
-    /// Cámara orbital: dirección desde el objetivo hacia el ojo = (sin yaw cos p, sin p, cos yaw cos p).
+    /// Apuntado de la cámara que mueve el ratón/mando: la dirección desde el objetivo hacia el ojo es
+    /// (sin yaw cos p, sin p, cos yaw cos p). `cam_pitch` positivo = ojo por encima (mira hacia abajo).
     pub cam_yaw: f32,
     pub cam_pitch: f32,
-    pub cam_dist: f32,
-    /// Altura (m) sobre los pies a la que mira la cámara orbital.
-    pub cam_height: f32,
+    /// Cámara del juego (modos, zonas, rutas, efectos). Compartida con el anfitrión de comandos de los guiones.
+    pub cam: Rc<RefCell<CamDirector>>,
     pub free: bool,
     free_eye: Vec3,
     acc: f32,
     triggers: Vec<MapTrigger>,
     inside: Vec<bool>,
     pub time: f32,
+    cam_vel: Vec3,
 }
 
 impl Game {
@@ -66,14 +72,59 @@ impl Game {
             // la cámara se coloca detrás del personaje
             cam_yaw: spawn_yaw + std::f32::consts::PI,
             cam_pitch: 18f32.to_radians(),
-            cam_dist: 5.0,
-            cam_height: 1.4,
+            cam: Rc::new(RefCell::new(CamDirector::new(CamOpts::default(), spawn))),
             free: false,
             free_eye: Vec3::ZERO,
             acc: 0.0,
             triggers,
             inside: vec![false; n],
             time: 0.0,
+            cam_vel: Vec3::ZERO,
+        }
+        .with_first_camera_frame()
+    }
+
+    /// Sustituye la cámara del juego (opciones de línea de órdenes, zonas del mapa) y la coloca sin transición.
+    pub fn set_camera(&mut self, d: Rc<RefCell<CamDirector>>) {
+        self.cam = d;
+        let _ = self.with_first_camera_frame_ref();
+    }
+    fn with_first_camera_frame(mut self) -> Game {
+        self.with_first_camera_frame_ref();
+        self
+    }
+    fn with_first_camera_frame_ref(&mut self) {
+        let col = MeshCollider(&self.mesh);
+        let ctx = self.camera_ctx(&col);
+        let body = self.pos() + Vec3::Y * 0.9;
+        self.cam.borrow_mut().update(&ctx, 0.0, body);
+    }
+    fn camera_ctx<'a>(&self, col: &'a MeshCollider<'a>) -> CameraCtx<'a> {
+        CameraCtx {
+            target_pos: self.pos(),
+            target_forward: Vec3::new(self.heading.sin(), 0.0, self.heading.cos()),
+            target_velocity: self.cam_vel,
+            target_height: self.ctrl.params.height,
+            aim_yaw: self.cam_yaw,
+            aim_pitch: -self.cam_pitch,
+            time: self.time,
+            collider: col,
+        }
+    }
+    /// ¿Hay que ocultar el modelo del jugador (y su sombra)? Lo pide la cámara (primera persona) si el juego lo permite.
+    pub fn hide_player(&self) -> bool {
+        self.cam.borrow().hide_target()
+    }
+    /// Yaw con el que se interpreta el movimiento: el apuntado en tercera/primera persona y órbita; en las demás
+    /// cámaras, la dirección horizontal de la propia cámara.
+    fn move_yaw(&self) -> f32 {
+        let d = self.cam.borrow();
+        match d.kind() {
+            "third_person" | "first_person" | "orbit" => self.cam_yaw,
+            _ => {
+                let f = d.pose.forward();
+                if f.x.abs() + f.z.abs() > 0.05 { (-f.x).atan2(-f.z) } else { self.cam_yaw }
+            }
         }
     }
 
@@ -85,7 +136,9 @@ impl Game {
     /// Gira la cámara (radianes). Con la cámara orbital, arrastrar el ratón a la derecha gira a la derecha.
     pub fn look(&mut self, dyaw: f32, dpitch: f32) {
         self.cam_yaw -= dyaw;
-        self.cam_pitch = (self.cam_pitch + dpitch).clamp(-12f32.to_radians(), 80f32.to_radians());
+        // primera persona mira hasta casi la vertical; las demás conservan los límites orbitales de siempre
+        let (lo, hi) = if self.cam.borrow().kind() == "first_person" { (-85f32, 85f32) } else { (-12f32, 80f32) };
+        self.cam_pitch = (self.cam_pitch + dpitch).clamp(lo.to_radians(), hi.to_radians());
     }
 
     fn orbit_dir(&self) -> Vec3 {
@@ -107,19 +160,17 @@ impl Game {
         if self.free {
             return (self.free_eye, self.free_eye - d);
         }
-        let target = self.pos() + Vec3::Y * self.cam_height;
-        // acercar la cámara si hay geometría entre el personaje y el ojo
-        let ray = Ray { origin: cv(target), dir: cv(d) };
-        let dist = match self.mesh.raycast(&ray, self.cam_dist) {
-            Some(h) => (h.t - 0.25).max(0.4),
-            None => self.cam_dist,
-        };
-        (target + d * dist, target)
+        let p = self.cam.borrow().pose;
+        (p.eye, p.target)
     }
 
+    /// Cámara de render: la del rig (con sus efectos) o, con F7, la libre.
     pub fn camera(&self) -> render::Camera {
-        let (eye, target) = self.camera_eye_target();
-        render::Camera { eye, target, near: 0.1, far: 300.0, fov_y: 55f32.to_radians() }
+        if self.free {
+            let (eye, target) = self.camera_eye_target();
+            return render::Camera { eye, target, near: 0.1, far: 300.0, fov_y: 55f32.to_radians(), projection: Default::default(), roll: 0.0 };
+        }
+        self.cam.borrow().pose.to_render()
     }
 
     /// Matriz de modelo del personaje (pies en el origen del modelo).
@@ -130,7 +181,9 @@ impl Game {
     /// Avanza `dt` segundos (paso fijo interno de 60 Hz). Devuelve los eventos de triggers recién disparados.
     pub fn update(&mut self, dt: f32, inp: &Input) -> Vec<String> {
         self.time += dt;
-        let (fwd, right) = (Vec3::new(-self.cam_yaw.sin(), 0.0, -self.cam_yaw.cos()), Vec3::new(self.cam_yaw.cos(), 0.0, -self.cam_yaw.sin()));
+        let my = self.move_yaw();
+        let (fwd, right) = (Vec3::new(-my.sin(), 0.0, -my.cos()), Vec3::new(my.cos(), 0.0, -my.sin()));
+        let before = self.pos();
         if self.free {
             let d = -self.orbit_dir();
             let v = d * inp.fwd + right * inp.right + Vec3::Y * inp.up;
@@ -152,6 +205,14 @@ impl Game {
         }
         // triggers: dispara al entrar (flanco), se rearma al salir
         let body = self.pos() + Vec3::Y * 0.9;
+        if dt > 0.0 {
+            self.cam_vel = (self.pos() - before) / dt;
+        }
+        {
+            let col = MeshCollider(&self.mesh);
+            let ctx = self.camera_ctx(&col);
+            self.cam.borrow_mut().update(&ctx, dt, body);
+        }
         let mut ev = vec![];
         for (i, t) in self.triggers.iter().enumerate() {
             let now = t.contains(body);
@@ -271,13 +332,51 @@ mod tests {
     fn camara_se_acerca_si_hay_pared() {
         let pared = (Vec3::new(-10.0, 0.0, -3.0), Vec3::new(10.0, 6.0, -2.5));
         // personaje mirando a +Z; la cámara queda detrás (-Z) a 5 m, pero la pared está a ~3 m
-        let g = Game::new(suelo_y_cajas(&[pared]), vec![], Vec3::new(0.0, 0.0, 0.0), 0.0);
-        let (eye, target) = g.camera_eye_target();
-        assert!((eye - target).length() <= 5.0 + 1e-3);
-        let mut g = g;
+        let mut g = Game::new(suelo_y_cajas(&[pared]), vec![], Vec3::new(0.0, 0.0, 0.0), 0.0);
+        // distancia del ojo al pivote (los pies + 1.4 m), que es lo que la colisión acorta
+        let dist = |g: &Game| (g.camera_eye_target().0 - (g.pos() + Vec3::Y * 1.4)).length();
+        assert!(dist(&g) <= 5.0 + 1e-3);
         correr(&mut g, 0.5, Input::default());
-        let (eye, target) = g.camera_eye_target();
-        assert!((eye - target).length() < 3.5, "{}", (eye - target).length());
+        assert!(dist(&g) < 3.5, "{}", dist(&g));
+        assert!(dist(&g) >= 0.4 - 1e-3);
+    }
+
+    #[test]
+    fn camara_por_defecto_conserva_distancia_fov_y_altura() {
+        let mut g = Game::new(suelo_y_cajas(&[]), vec![], Vec3::new(0.0, 0.0, 0.0), 0.0);
+        correr(&mut g, 0.5, Input::default());
+        let c = g.camera();
+        assert!(((c.eye - (g.pos() + Vec3::Y * 1.4)).length() - 5.0).abs() < 1e-3);
+        assert!((c.fov_y - 55f32.to_radians()).abs() < 1e-6 && !c.is_ortho());
+        // 18 grados de elevación, detrás del personaje (que mira a +Z => cámara en -Z)
+        let d = (c.eye - (g.pos() + Vec3::Y * 1.4)).normalize();
+        assert!((d.y - 18f32.to_radians().sin()).abs() < 1e-3 && d.z < -0.9, "{d:?}");
+    }
+
+    #[test]
+    fn primera_persona_oculta_al_jugador_y_la_tercera_no() {
+        for (kind, hide_self, want) in [("first", true, true), ("first", false, false), ("third", true, false)] {
+            let mut g = Game::new(suelo_y_cajas(&[]), vec![], Vec3::new(0.0, 0.0, 0.0), 0.0);
+            g.set_camera(Rc::new(RefCell::new(CamDirector::new(CamOpts { kind: kind.into(), hide_self, ..Default::default() }, g.pos()))));
+            correr(&mut g, 0.3, Input::default());
+            assert_eq!(g.hide_player(), want, "{kind} hide_self={hide_self}");
+        }
+        // en primera persona el ojo está en la cabeza del personaje
+        let mut g = Game::new(suelo_y_cajas(&[]), vec![], Vec3::new(0.0, 0.0, 0.0), 0.0);
+        g.set_camera(Rc::new(RefCell::new(CamDirector::new(CamOpts { kind: "first".into(), ..Default::default() }, g.pos()))));
+        correr(&mut g, 0.3, Input::default());
+        assert!((g.camera().eye - (g.pos() + Vec3::Y * 1.6)).length() < 0.05, "{:?}", g.camera().eye);
+    }
+
+    #[test]
+    fn camara_lateral_mueve_al_personaje_segun_la_pantalla() {
+        // cámara lateral (mira a -Z, derecha de pantalla = +X): "derecha" desplaza hacia +X
+        let mut g = Game::new(suelo_y_cajas(&[]), vec![], Vec3::new(0.0, 0.0, 0.0), 0.0);
+        g.set_camera(Rc::new(RefCell::new(CamDirector::new(CamOpts { kind: "side".into(), ..Default::default() }, g.pos()))));
+        correr(&mut g, 0.3, Input::default());
+        let x0 = g.pos().x;
+        correr(&mut g, 1.0, Input { right: 1.0, ..Default::default() });
+        assert!(g.pos().x > x0 + 4.0 && g.pos().z.abs() < 0.5, "{:?}", g.pos());
     }
 
     #[test]

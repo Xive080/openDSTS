@@ -23,6 +23,9 @@
 //!   --render-all (headless): renderiza cada paso de la simulacion (la captura final ya parte con caches calientes).
 //!   --record DIR --path ruta.txt [--fps 30]: graba un vídeo (PNG numerados) con cámara cinematográfica; cada línea de la ruta es
 //!   `t x y z tx ty tz [fov_grados]` (ojo y objetivo; interpolación Catmull-Rom). Con ffmpeg: -framerate 30 -i DIR/f_%05d.png.
+//!   Cámara (crate `camera`, ver `app::cam_glue`): --camera third|first|fixed|side|iso, --cam-dist M, --cam-height M, --cam-fov GRADOS,
+//!   --cam-shoulder left|right|M, --cam-ortho ALTO, --cam-show-self, --cam-paths rutas.txt (`campath 1`). Zonas: triggers con `prop camera ZONA`;
+//!   con --events los guiones tienen camera, camera_zone, camera_cut, camera_push/pop, camera_shake, camera_fov, camera_look, camera_path, camera_wait, camera_roll.
 //!   --script: ver `app::script` (teclas simuladas por tiempo, p. ej. avanzar 2 s).
 use app::game::{Game, Input};
 use app::script::Script;
@@ -156,6 +159,8 @@ struct Session {
     walk: f32,
     last_xz: (f32, f32),
     game: Game,
+    /// Enlace del anfitrión de comandos de cámara de los guiones con la cámara de este mapa.
+    cam_link: app::cam_glue::CamLink,
     env: Env,
     /// Entorno de día guardado mientras el modo noche está activo.
     day_env: Option<Env>,
@@ -258,7 +263,9 @@ fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<
     map.env.lighting.apply_cli(&cli);
     let lights = opts.collect(&map.lights, 40.0, |x, z| map.ground(x, z));
     println!("{} luces dinámicas, bloom {}", lights.len(), if opts.post.bloom { "on" } else { "off" });
-    for w in &map.warnings {
+    // las entidades `custom camera` (posiciones de cámara reutilizables) las lee `app::cam_glue`, no el render
+    let cam_ents: Vec<String> = world::camera_zone::camera_points(&world).into_iter().map(|c| format!("{}: tipo custom `camera`", c.name)).collect();
+    for w in map.warnings.iter().filter(|w| !cam_ents.iter().any(|c| w.starts_with(c.as_str()))) {
         println!("AVISO: {w}");
     }
     let cp: Vec<collide::Vec3> = map.col_positions.iter().map(|v| collide::Vec3::new(v[0], v[1], v[2])).collect();
@@ -287,23 +294,51 @@ fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<
             (Vec3::new(0.0, map.ground(0.0, 0.0) + 2.0, 0.0), 0.0)
         }
     };
-    let (normal_triggers, interactables) = app::interact::split_triggers(&world, &map.triggers);
-    let game = Game::with_world(mesh, normal_triggers, spawn, yaw);
+    let (mut normal_triggers, interactables) = app::interact::split_triggers(&world, &map.triggers);
+    // un trigger que solo define una zona de cámara (sin `event`) no dispara nada al entrar
+    normal_triggers.retain(|t| !(t.event.is_empty() && world.entity(&t.name).is_some_and(|e| e.prop("camera").is_some())));
+    let mut game = Game::with_world(mesh, normal_triggers, spawn, yaw);
     let player = player_model(r, &mut assets);
     let hero_path = opt(&cfg.args, "--hero");
     let hero = hero_path.and_then(|p| gltf::Gltf::load(std::path::Path::new(&p)).ok()).map(|sc| r.load_gltf(&sc, render::gltf_scene::GltfOptions::default()));
-    let mut game = game;
+    // cámara: banderas --camera/--cam-*, zonas del mapa y rutas con nombre
+    let mut copts = app::cam_glue::CamOpts::from_args(&cfg.args).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2)
+    });
     if hero.is_some() {
-        game.cam_height = 1.15;
-        game.cam_dist = 3.2;
+        // el protagonista articulado es más bajo: cámara más cerca y baja (salvo que la línea de órdenes diga otra cosa)
+        copts.height.get_or_insert(1.15);
+        copts.dist.get_or_insert(3.2);
         game.cam_pitch = 14f32.to_radians();
         if let Some(v) = opt(&cfg.args, "--hero-cam") {
-            let n: Vec<f32> = v.split(',').map(|x| x.parse().expect("--hero-cam dist,altura,pitch°")).collect();
-            game.cam_dist = n[0];
-            game.cam_height = n[1];
+            let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if n.len() != 3 || n.iter().any(|x| !x.is_finite()) {
+                eprintln!("error: --hero-cam espera dist,altura,pitch° (3 numeros), recibido '{v}'");
+                std::process::exit(2);
+            }
+            copts.dist = Some(n[0]);
+            copts.height = Some(n[1]);
             game.cam_pitch = n[2].to_radians();
         }
     }
+    let mut director = app::cam_glue::CamDirector::new(copts, game.pos());
+    for w in director.load_zones(&world, &map.triggers) {
+        println!("AVISO: {w}");
+    }
+    if let Some(p) = opt(&cfg.args, "--cam-paths") {
+        match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| app::cam_glue::parse_paths(&t)) {
+            Ok(m) => {
+                println!("{} rutas de cámara cargadas de {p}", m.len());
+                director.paths = m;
+            }
+            Err(e) => println!("AVISO: --cam-paths {p}: {e}"),
+        }
+    }
+    if director.zone_count() > 0 {
+        println!("{} zonas de cámara", director.zone_count());
+    }
+    game.set_camera(std::rc::Rc::new(std::cell::RefCell::new(director)));
     let mut companion = match companion_id(&cfg.args) {
         Some(id) => {
             let (idle, run) = (opt(&cfg.args, "--companion-idle").unwrap_or_else(|| "idle".into()), opt(&cfg.args, "--companion-run").unwrap_or_else(|| "run".into()));
@@ -322,7 +357,8 @@ fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<
         d.lugar = Some(Vec3::new(m.0[12], 0.0, m.0[14]));
     }
     let env = map.env;
-    Ok(Session { next: None, map_path: map_path.to_string(), companion, fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, overlay: Overlay::new(), overlay_on: cfg.args.iter().any(|x| x == "--overlay"), fps: 0.0, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0,
+    let cam_link: app::cam_glue::CamLink = std::rc::Rc::new(std::cell::RefCell::new(game.cam.clone()));
+    Ok(Session { next: None, cam_link, map_path: map_path.to_string(), companion, fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, overlay: Overlay::new(), overlay_on: cfg.args.iter().any(|x| x == "--overlay"), fps: 0.0, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0,
         #[cfg(feature = "events")]
         ev: None,
         #[cfg(feature = "events")]
@@ -350,7 +386,13 @@ impl Session {
         };
         #[cfg(not(feature = "audio"))]
         let wrap = |h: Box<dyn events::EventHost>| h;
+        // comandos de cámara (`camera`, `camera_zone`, `camera_wait`...) por fuera del de audio
+        let link = self.cam_link.clone();
+        let wrap = move |h: Box<dyn events::EventHost>| -> Box<dyn events::EventHost> { Box::new(app::cam_glue::CameraHost::new(wrap(h), link.clone())) };
         (self.ev, self.gui) = open_events(args, &self.map_path, &wrap);
+        if let Some(g) = &mut self.ev {
+            g.register_camera(self.game.cam.borrow().rig.clone());
+        }
     }
     #[cfg(not(feature = "events"))]
     fn init_events(&mut self, args: &[String]) {
@@ -401,7 +443,7 @@ impl Session {
         if let Some(d) = &self.companion {
             v.push(Instance { model: &d.model, xf: None });
         }
-        if !self.game.free {
+        if !self.game.free && !self.game.hide_player() {
             match &self.hero {
                 Some(h) => {
                     let root = self.game.player_xf();
@@ -583,6 +625,22 @@ impl Session {
                 self.next = Some((dir.join(m).to_string_lossy().to_string(), sp));
             }
         }
+        // cámara: errores de comandos (sin abortar el guion) y eventos de ruta (`@nombre` -> `when trigger nombre`)
+        {
+            let cam = self.game.cam.clone();
+            let mut cam = cam.borrow_mut();
+            for e in cam.take_errors() {
+                println!("[cámara] {e}");
+            }
+            #[allow(unused_variables)]
+            for n in cam.take_path_events() {
+                println!("[cámara] evento de ruta {n}");
+                #[cfg(feature = "events")]
+                if let Some(g) = &mut self.ev {
+                    g.on_trigger(&n);
+                }
+            }
+        }
         #[cfg(feature = "events")]
         if let Some(g) = &mut self.ev {
             g.tick(dt as f64);
@@ -696,7 +754,7 @@ fn path_camera(k: &[Key], t: f32) -> render::Camera {
     let (p0, p3) = (g(i as isize - 1), g(i as isize + 2));
     let eye = catmull(p0.eye, a.eye, b.eye, p3.eye, u);
     let tgt = catmull(p0.tgt, a.tgt, b.tgt, p3.tgt, u);
-    render::Camera { eye, target: tgt, near: 0.1, far: 400.0, fov_y: (a.fov + (b.fov - a.fov) * u).to_radians() }
+    render::Camera { eye, target: tgt, near: 0.1, far: 400.0, fov_y: (a.fov + (b.fov - a.fov) * u).to_radians(), projection: Default::default(), roll: 0.0 }
 }
 
 /// Si un trigger pidió cambiar de mapa, carga el nuevo y sustituye la sesión.
@@ -717,6 +775,14 @@ fn maybe_switch(s: &mut Session, r: &mut Renderer, cfg: &Cfg) {
                     n.adopt_audio(s.audio.take());
                     n
                 };
+                let mut n = n;
+                // el anfitrión de eventos (y el guardado) siguen apuntando a la cámara del mapa nuevo
+                n.cam_link = s.cam_link.clone();
+                *n.cam_link.borrow_mut() = n.game.cam.clone();
+                #[cfg(feature = "events")]
+                if let Some(g) = &mut n.ev {
+                    g.register_camera(n.game.cam.borrow().rig.clone());
+                }
                 *s = n;
             }
             Err(e) => println!("ERROR al cambiar de mapa: {e}"),
