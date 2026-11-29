@@ -211,9 +211,42 @@ impl Runner {
         Ok(())
     }
 
+    /// Pila de llamadas, de la más externa a la actual: `(evento, contador de programa)`.
+    /// El contador es el índice en `Event::body` de la instrucción que se ejecuta (o está pendiente de respuesta).
+    pub fn call_stack(&self) -> Vec<(&str, usize)> { self.stack.iter().map(|f| (f.event.as_str(), f.pc)).collect() }
+    /// Evento y contador de programa actuales (cima de la pila), si hay evento en curso.
+    pub fn pc(&self) -> Option<(&str, usize)> { self.stack.last().map(|f| (f.event.as_str(), f.pc)) }
+    /// Línea de origen de la instrucción actual (0 si no hay o el guion ya no coincide).
+    pub fn current_line(&self, script: &Script) -> usize { self.instr(script).map_or(0, |i| i.line) }
+    /// ¿Espera la respuesta del anfitrión (diálogo, elección o comando)?
+    pub fn awaiting_answer(&self) -> bool { matches!(self.pending, Pending::Say(_) | Pending::Choice(_) | Pending::Command(_)) }
+    /// Segundos que le quedan a una espera en curso.
+    pub fn wait_remaining(&self) -> Option<f64> {
+        match self.pending {
+            Pending::Wait(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Un paso de depuración: ejecuta **una** instrucción con el ejecutor real (sin avanzar el tiempo).
+    /// Si hay una espera en curso, la da por cumplida (ese es el paso); si espera una respuesta,
+    /// solo reemite la solicitud tras cargar un guardado. Arrancar un evento de la cola emite
+    /// `Request::Begin` y ejecuta su primera instrucción; pasar del final de un evento emite `End`.
+    pub fn step(&mut self, script: &Script, ctx: &mut Ctx) -> Vec<Request> {
+        if let Pending::Wait(_) = self.pending {
+            self.pending = Pending::None;
+            self.advance();
+            return Vec::new();
+        }
+        self.run(0.0, script, ctx, Some(1))
+    }
+
     /// Avanza `dt` segundos y devuelve las solicitudes nuevas.
-    pub fn tick(&mut self, dt: f64, script: &Script, ctx: &mut Ctx) -> Vec<Request> {
+    pub fn tick(&mut self, dt: f64, script: &Script, ctx: &mut Ctx) -> Vec<Request> { self.run(dt, script, ctx, None) }
+
+    fn run(&mut self, dt: f64, script: &Script, ctx: &mut Ctx, limit: Option<usize>) -> Vec<Request> {
         let mut out = Vec::new();
+        let mut executed = 0usize;
         match self.pending.clone() {
             Pending::Wait(r) => {
                 let r = r - dt;
@@ -273,6 +306,10 @@ impl Runner {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(m) => self.fail(&mut out, line, m),
+            }
+            executed += 1;
+            if limit.is_some_and(|l| executed >= l) {
+                break;
             }
         }
         out

@@ -12,6 +12,8 @@
 //! - [`runner`]: la máquina de estados (`Runner::tick(dt)` devuelve [`Request`]s al
 //!   anfitrión; se reanuda con `Runner::answer`). Implementa `state::Persist`, así que
 //!   se guarda y restaura en mitad de un evento.
+//! - [`edit`]: edición de guiones sobre el texto (renombrar, mover, comandos, disparadores, aristas)
+//!   cambiando solo las líneas afectadas, y [`undo`]: pila de deshacer/rehacer a nivel de texto.
 //! - [`host`]: el trait `EventHost` que implementa el juego, `drive` (bombea solicitudes
 //!   contra un anfitrión) y `TestHost` para pruebas.
 //! - [`reload`]: vigila la fecha de modificación de un fichero y recarga el guion sin
@@ -23,17 +25,21 @@
 //!
 //! Solo usa `std` y el crate `state`.
 pub mod cond;
+pub mod edit;
 pub mod host;
 pub mod reload;
 pub mod runner;
 pub mod script;
+pub mod undo;
 pub mod validate;
 
 pub use cond::{Cond, Op, Operand};
 pub use host::{drive, EventHost, Reply, TestHost};
 pub use reload::{reload_if_changed, Reload, Watcher};
 pub use runner::{Answer, Ctx, Request, Runner};
-pub use script::{Cmd, Define, Event, Instr, Script, When, WhenKind};
+pub use script::{Cmd, Define, Event, Instr, Meta, Script, Span, When, WhenKind};
+pub use edit::{Edit, EditError, EdgeKind, RefKind, Reference};
+pub use undo::UndoStack;
 pub use validate::{validate, has_errors, Issue, ValidateOpts};
 
 use std::fmt;

@@ -61,11 +61,54 @@ impl WhenKind {
         })
     }
 }
+/// Rango de bytes `[start, end)` de una ficha dentro de su línea.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Posición en el texto fuente y trivia (comentarios y líneas en blanco) de una línea.
+///
+/// Es información de edición, no de significado: **la igualdad de `Meta` siempre es
+/// verdadera**, así que dos guiones iguales salvo formato siguen comparándose como iguales.
+#[derive(Clone, Debug, Default)]
+pub struct Meta {
+    /// Línea de origen (desde 1; 0 = sin origen, p. ej. un `When` creado a mano).
+    pub line: usize,
+    /// Última línea que ocupa (para un evento: la de su último comando o cabecera).
+    pub end_line: usize,
+    /// Columna (byte, desde 0) de la primera ficha de la línea.
+    pub col: usize,
+    /// Rango de cada ficha de la línea (comillas incluidas).
+    pub tokens: Vec<Span>,
+    /// Líneas de trivia (comentarios y vacías, tal cual, sin salto de línea) justo antes de esta línea.
+    pub lead: Vec<String>,
+    /// Resto de la línea tras la última ficha (espacios y comentario `# ...`), tal cual; vacío si no hay.
+    pub trail: String,
+}
+impl PartialEq for Meta {
+    fn eq(&self, _: &Meta) -> bool { true }
+}
+impl Meta {
+    /// Primera línea del bloque propio de esta línea: la suya menos los comentarios
+    /// contiguos justo encima (sin línea en blanco de por medio).
+    pub fn block_start(&self) -> usize { self.line - self.attached() }
+    /// Cuántas líneas de comentario pegadas encima pertenecen a esta línea.
+    pub fn attached(&self) -> usize {
+        self.lead.iter().rev().take_while(|l| !l.trim().is_empty()).count()
+    }
+}
+
 /// Una línea `when`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct When {
     pub kind: WhenKind,
     pub name: String,
+    pub meta: Meta,
+}
+impl When {
+    pub fn new(kind: WhenKind, name: impl Into<String>) -> When { When { kind, name: name.into(), meta: Meta::default() } }
 }
 impl When {
     /// ¿Dispara este `when` el suceso `(kind, name)`?
@@ -101,6 +144,7 @@ pub enum Cmd {
 pub struct Instr {
     pub line: usize,
     pub cmd: Cmd,
+    pub meta: Meta,
 }
 impl PartialEq for Instr {
     fn eq(&self, o: &Instr) -> bool { self.cmd == o.cmd }
@@ -113,7 +157,11 @@ pub struct Event {
     pub line: usize,
     pub whens: Vec<When>,
     pub guards: Vec<Cond>,
+    /// Posición de cada guarda de `guards` (mismo orden).
+    pub guard_meta: Vec<Meta>,
     pub body: Vec<Instr>,
+    /// Posición de la cabecera `event` (`meta.end_line` = última línea del evento).
+    pub meta: Meta,
     /// Etiqueta -> índice de su instrucción `label` en `body`.
     pub labels: BTreeMap<String, usize>,
 }
@@ -123,12 +171,51 @@ pub struct Define {
     pub line: usize,
     pub key: String,
     pub value: Value,
+    pub meta: Meta,
 }
 /// Un guion completo.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Script {
     pub defines: Vec<Define>,
     pub events: Vec<Event>,
+    /// Trivia tras la última línea con contenido (en `tail.lead`).
+    pub tail: Meta,
+}
+
+/// Rangos de byte de las fichas de una línea, con la misma regla que `state::text::tokens`.
+pub fn token_spans(line: &str) -> Vec<Span> {
+    let mut out = Vec::new();
+    let mut it = line.char_indices().peekable();
+    while let Some(&(i, c)) = it.peek() {
+        if c.is_whitespace() {
+            it.next();
+        } else if c == '#' {
+            break;
+        } else if c == '"' {
+            it.next();
+            let mut end = line.len();
+            while let Some((j, c)) = it.next() {
+                if c == '\\' {
+                    it.next();
+                } else if c == '"' {
+                    end = j + 1;
+                    break;
+                }
+            }
+            out.push(Span { start: i, end });
+        } else {
+            let mut end = line.len();
+            while let Some(&(j, c)) = it.peek() {
+                if c.is_whitespace() || c == '"' {
+                    end = j;
+                    break;
+                }
+                it.next();
+            }
+            out.push(Span { start: i, end });
+        }
+    }
+    out
 }
 
 const KEYWORDS: &[&str] = &["event", "define", "when", "if", "label", "say", "choice", "set", "add", "give", "take", "wait", "goto", "call", "end"];
@@ -143,11 +230,27 @@ impl Script {
     pub fn parse(src: &str) -> Result<Script, ScriptError> {
         let mut sc = Script::default();
         let mut cur: Option<Event> = None;
+        let mut lead: Vec<String> = Vec::new();
         for (i, raw) in src.lines().enumerate() {
             let ln = i + 1;
             let t = tokens(raw, ln)?;
             if t.is_empty() {
+                lead.push(raw.to_string());
                 continue;
+            }
+            let spans = token_spans(raw);
+            let meta = Meta {
+                line: ln,
+                end_line: ln,
+                col: spans.first().map_or(0, |s| s.start),
+                trail: raw[spans.last().map_or(0, |s| s.end)..].to_string(),
+                tokens: spans,
+                lead: std::mem::take(&mut lead),
+            };
+            if let Some(e) = cur.as_mut() {
+                if t[0].text != "event" || t[0].quoted {
+                    e.meta.end_line = ln;
+                }
             }
             let err = |m: String| ScriptError::new(ln, m);
             if t[0].quoted {
@@ -166,7 +269,7 @@ impl Script {
                     if sc.defines.iter().any(|d| d.key == key) {
                         return Err(err(format!("variable ya declarada: {key}")));
                     }
-                    sc.defines.push(Define { line: ln, key, value });
+                    sc.defines.push(Define { line: ln, key, value, meta });
                 }
                 "event" => {
                     if t.len() != 2 || t[1].quoted || !valid_name(&t[1].text) {
@@ -178,7 +281,7 @@ impl Script {
                     if sc.events.iter().any(|e| e.name == t[1].text) {
                         return Err(err(format!("evento repetido: {}", t[1].text)));
                     }
-                    cur = Some(Event { name: t[1].text.clone(), line: ln, whens: vec![], guards: vec![], body: vec![], labels: BTreeMap::new() });
+                    cur = Some(Event { name: t[1].text.clone(), line: ln, whens: vec![], guards: vec![], guard_meta: vec![], body: vec![], meta, labels: BTreeMap::new() });
                 }
                 w => {
                     let Some(ev) = cur.as_mut() else { return Err(err(format!("'{w}' fuera de un evento"))) };
@@ -192,13 +295,14 @@ impl Script {
                             if t[2].text.is_empty() {
                                 return Err(err("nombre vacío en 'when'".into()));
                             }
-                            ev.whens.push(When { kind, name: t[2].text.clone() });
+                            ev.whens.push(When { kind, name: t[2].text.clone(), meta });
                         }
                         "if" => {
                             if !ev.body.is_empty() {
                                 return Err(err("'if' solo vale en la cabecera; en el cuerpo use 'goto X if COND'".into()));
                             }
                             ev.guards.push(Cond::parse(&t[1..], ln)?);
+                            ev.guard_meta.push(meta);
                         }
                         _ => {
                             let cmd = parse_cmd(&t, ln)?;
@@ -207,13 +311,14 @@ impl Script {
                                     return Err(err(format!("etiqueta repetida: {l}")));
                                 }
                             }
-                            ev.body.push(Instr { line: ln, cmd });
+                            ev.body.push(Instr { line: ln, cmd, meta });
                         }
                     }
                 }
             }
         }
         sc.events.extend(cur);
+        sc.tail.lead = lead;
         Ok(sc)
     }
     pub fn event(&self, name: &str) -> Option<&Event> { self.events.iter().find(|e| e.name == name) }
