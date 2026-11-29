@@ -1,0 +1,5 @@
+[package]
+name = "state"
+edition.workspace = true
+version.workspace = true
+description = "Estado de juego agnostico: variables tipadas, inventario, guardado en slots y extension Persist"
