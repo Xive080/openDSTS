@@ -3,6 +3,12 @@
 //!   F1 sombras, F2 niebla, F3 inspector (superposición con fps, ms por pasada, recuentos, cámara y calidad), F4 bloom, F5 modo noche,
 //!   F6 luces, F7 cámara libre: WASD vuela, Espacio sube, Shift baja).
 //!   --events guion.ev (feature `events`): eventos de juego; los triggers del mapa disparan `when trigger NOMBRE` (ver crate `events`).
+//!   Los `say`/`choice` salen en pantalla (crate `ui`; Enter/Espacio/E confirman, flechas o W/S eligen, X o Retroceso cancelan, el mando
+//!   usa cruceta y botones) y bloquean el movimiento; `--events-console` los imprime por consola y elige siempre la primera opción.
+//!   Con eventos: --ui-theme tema.dtheme, --ui-font fuente.ttf (sin ella, fuente bitmap incrustada) y --hud VAR=MAX (barra de una variable).
+//!   --companion ID [--companion-idle ANIM] [--companion-run ANIM]: modelo con huesos que sigue al protagonista (sin la bandera no hay compañero;
+//!   --no-companion lo desactiva; --digimon y --no-digimon siguen funcionando pero están obsoletas).
+//!   Interacción: la tecla E (o el botón de acción) junto a un trigger del mapa con `prop interact true` dispara `when interact EVENTO` (ver `app::interact`).
 //!   --overlay: el inspector arranca visible (también sale en --screenshot y --headless).
 //!   Luces/postproceso por línea de órdenes: --night --no-lights --no-tiles --lights N --no-bloom --bloom x --exposure x
 //!   --saturation x --contrast x --tint r,g,b (ver `render::FrameOpts`).
@@ -44,9 +50,8 @@ struct Cfg {
     args: Vec<String>,
 }
 
-/// Todo lo que no depende de la ventana: mapa, personaje y estado de F1/F2.
-/// Compañero Digimon (modelo del juego con huesos) que sigue al protagonista.
-struct Digi {
+/// Compañero (modelo con huesos y dos animaciones: reposo y carrera) que sigue al protagonista.
+struct Companion {
     model: Model,
     rest: Vec<anim::Pose>,
     parents: Vec<Option<u16>>,
@@ -59,13 +64,13 @@ struct Digi {
     frame: f32,
     /// Segundos que lleva quieto el protagonista.
     idle_t: f32,
-    /// Sitio al que solo el Digimon puede entrar (el baño): va ahí cuando el protagonista se queda cerca.
+    /// Sitio al que solo el compañero puede entrar: va ahí cuando el protagonista se queda cerca.
     lugar: Option<Vec3>,
 }
-const DIGI_SCALE: f32 = 0.8;
-const DIGI_FACING: f32 = 0.0;
+const COMPANION_SCALE: f32 = 0.8;
+const COMPANION_FACING: f32 = 0.0;
 
-fn load_digi(r: &mut Renderer, assets: &mut Assets, id: &str, idle: &str, run: &str, pos: Vec3) -> Option<Digi> {
+fn load_companion(r: &mut Renderer, assets: &mut Assets, id: &str, idle: &str, run: &str, pos: Vec3) -> Option<Companion> {
     let gdata = assets.read(&format!("{id}.geom"))?;
     let g = geom::Geom::parse(&gdata)?;
     let idle = anim::Anim::parse(&assets.read(&format!("{id}_{idle}.anim"))?)?;
@@ -74,10 +79,10 @@ fn load_digi(r: &mut Renderer, assets: &mut Assets, id: &str, idle: &str, run: &
     let parents: Vec<Option<u16>> = g.joints.iter().map(|j| j.parent).collect();
     let w_rest = render::skin::world_matrices(&rest, &parents);
     let model = r.load_model(&g, assets);
-    Some(Digi { model, rest, parents, w_rest, idle, run, pos, yaw: 0.0, moving: false, frame: 0.0, idle_t: 0.0, lugar: None })
+    Some(Companion { model, rest, parents, w_rest, idle, run, pos, yaw: 0.0, moving: false, frame: 0.0, idle_t: 0.0, lugar: None })
 }
 
-impl Digi {
+impl Companion {
     /// Sigue a `target` (suelo) con aceleración suave; devuelve si se mueve.
     fn follow(&mut self, target: Vec3, player: Vec3, dt: f32) {
         let mut to = Vec3::new(target.x - self.pos.x, 0.0, target.z - self.pos.z);
@@ -117,7 +122,7 @@ impl Digi {
             })
             .collect();
         let w_anim = render::skin::world_matrices(&posed, &self.parents);
-        let m = Mat4::from_translation(self.pos) * Mat4::from_rotation_y(self.yaw + DIGI_FACING) * Mat4::from_scale(Vec3::splat(DIGI_SCALE));
+        let m = Mat4::from_translation(self.pos) * Mat4::from_rotation_y(self.yaw + COMPANION_FACING) * Mat4::from_scale(Vec3::splat(COMPANION_SCALE));
         let pal = render::skin::joint_palette(m, &w_anim, &self.w_rest);
         for (i, d) in self.model.draws.iter().enumerate() {
             if !d.palette.is_empty() {
@@ -134,12 +139,13 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
     a + d * t
 }
 
+/// Todo lo que no depende de la ventana: mapa, personaje y estado de F1/F2.
 struct Session {
     /// Cambio de mapa pedido por un trigger `ir:mapa.dmap[@spawn]`.
     next: Option<(String, Option<String>)>,
     map_path: String,
     map: MapScene,
-    digi: Option<Digi>,
+    companion: Option<Companion>,
     player: Model,
     /// Protagonista (GLB con piezas articuladas); si existe sustituye al cilindro provisional.
     hero: Option<render::gltf_scene::GltfModel>,
@@ -164,6 +170,12 @@ struct Session {
     /// Eventos de juego (`--events guion.ev`, feature `events`).
     #[cfg(feature = "events")]
     ev: Option<app::events_glue::EventGlue>,
+    /// Interfaz de los eventos (diálogos, elecciones, HUD); vive mientras haya `--events` y sobrevive al cambio de mapa.
+    #[cfg(feature = "events")]
+    gui: Option<app::ui_glue::UiGlue>,
+    /// Entidades con las que se interactúa (triggers con `prop interact`) y detector de pulsación de la acción.
+    interactables: Vec<app::interact::Interactable>,
+    interact_edge: app::interact::Edge,
 }
 
 /// Personaje provisional: cilindro con un "morro" que marca el frente (+Z local).
@@ -177,20 +189,55 @@ fn player_model(r: &mut Renderer, assets: &mut Assets) -> Model {
     let strip = b.to_strip().expect("personaje");
     r.upload_mesh(assets, b.verts, &strip, &ProcMaterial { color: [0.95, 0.45, 0.15, 1.0], ..Default::default() })
 }
+/// Banderas obsoletas y su sustituta (se aceptan con aviso).
+const DEPRECATED_FLAGS: &[(&str, &str)] = &[("--digimon", "--companion"), ("--no-digimon", "--no-companion")];
+
+/// Avisa de las banderas obsoletas presentes en `args`.
+fn warn_deprecated(args: &[String]) {
+    for (old, new) in DEPRECATED_FLAGS {
+        if args.iter().any(|a| a == old) {
+            println!("AVISO: {old} está obsoleta; use {new}");
+        }
+    }
+}
+
+/// Id del compañero pedido con `--companion ID` (o la bandera obsoleta `--digimon ID`);
+/// `--no-companion` (o `--no-digimon`) lo desactiva. Sin bandera no hay compañero: el motor no
+/// conoce ningún modelo por defecto.
+fn companion_id(args: &[String]) -> Option<String> {
+    if args.iter().any(|a| a == "--no-companion" || a == "--no-digimon") {
+        return None;
+    }
+    opt(args, "--companion").or_else(|| opt(args, "--digimon"))
+}
+
 fn collide_params() -> collide::ControllerParams {
     collide::ControllerParams::default()
 }
 
 /// `--events guion.ev` (feature `events`): carga el guion de eventos de la sesión.
 #[cfg(feature = "events")]
-fn open_events(args: &[String], map_path: &str) -> Option<app::events_glue::EventGlue> {
-    let p = opt(args, "--events")?;
+fn open_events(args: &[String], map_path: &str) -> (Option<app::events_glue::EventGlue>, Option<app::ui_glue::UiGlue>) {
+    let Some(p) = opt(args, "--events") else { return (None, None) };
     let name = std::path::Path::new(map_path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    match app::events_glue::EventGlue::open(&p, &name) {
-        Ok(g) => Some(g),
+    // Por defecto los diálogos salen en pantalla (crate ui); `--events-console` vuelve al anfitrión de consola.
+    let (gui, host): (Option<app::ui_glue::UiGlue>, Box<dyn events::EventHost>) = if args.iter().any(|x| x == "--events-console") {
+        (None, Box::new(app::events_glue::LogHost))
+    } else {
+        let (g, h) = app::ui_glue::UiGlue::new(args);
+        (Some(g), h)
+    };
+    match app::events_glue::EventGlue::open_with(&p, &name, host) {
+        Ok(mut g) => {
+            if let Some(gui) = &gui {
+                gui.bind(&g.store, &g.inv);
+                g.observer = Some(gui.observer());
+            }
+            (Some(g), gui)
+        }
         Err(e) => {
             println!("AVISO: --events {p}: {e}");
-            None
+            (None, None)
         }
     }
 }
@@ -241,7 +288,8 @@ fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<
             (Vec3::new(0.0, map.ground(0.0, 0.0) + 2.0, 0.0), 0.0)
         }
     };
-    let game = Game::with_world(mesh, map.triggers.clone(), spawn, yaw);
+    let (normal_triggers, interactables) = app::interact::split_triggers(&world, &map.triggers);
+    let game = Game::with_world(mesh, normal_triggers, spawn, yaw);
     let player = player_model(r, &mut assets);
     let hero_path = opt(&cfg.args, "--hero").unwrap_or_else(|| "/home/deck/DSTS-textures/maps/obj/protagonista.glb".into());
     let hero = gltf::Gltf::load(std::path::Path::new(&hero_path)).ok().map(|sc| r.load_gltf(&sc, render::gltf_scene::GltfOptions::default()));
@@ -257,28 +305,61 @@ fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<
             game.cam_pitch = n[2].to_radians();
         }
     }
-    let digi = if cfg.args.iter().any(|a| a == "--no-digimon") {
-        None
-    } else {
-        let id = opt(&cfg.args, "--digimon").unwrap_or_else(|| "chr050".into());
-        let p = game.pos();
-        load_digi(r, &mut assets, &id, "bn01", "br01", Vec3::new(p.x - 1.2, p.y, p.z - 1.2))
+    let mut companion = match companion_id(&cfg.args) {
+        Some(id) => {
+            let (idle, run) = (opt(&cfg.args, "--companion-idle").unwrap_or_else(|| "idle".into()), opt(&cfg.args, "--companion-run").unwrap_or_else(|| "run".into()));
+            let p = game.pos();
+            let c = load_companion(r, &mut assets, &id, &idle, &run, Vec3::new(p.x - 1.2, p.y, p.z - 1.2));
+            if c.is_none() {
+                println!("AVISO: no se pudo cargar el compañero '{id}' (faltan {id}.geom o sus animaciones {id}_{idle}.anim / {id}_{run}.anim)");
+            }
+            c
+        }
+        None => None,
     };
-    let mut digi = digi;
-    if let (Some(d), Some(b)) = (digi.as_mut(), world.entities.iter().find(|e| e.name == "bano")) {
+    // el sitio reservado al compañero es la entidad `companion_spot` (`bano` se acepta como nombre antiguo)
+    if let (Some(d), Some(b)) = (companion.as_mut(), world.entities.iter().find(|e| e.name == "companion_spot" || e.name == "bano")) {
         let m = world.world_matrix(&b.name).unwrap_or(b.local_matrix());
         d.lugar = Some(Vec3::new(m.0[12], 0.0, m.0[14]));
     }
     let env = map.env;
-    Ok(Session { next: None, map_path: map_path.to_string(), digi, fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, overlay: Overlay::new(), overlay_on: cfg.args.iter().any(|x| x == "--overlay"), fps: 0.0, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0,
+    Ok(Session { next: None, map_path: map_path.to_string(), companion, fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, overlay: Overlay::new(), overlay_on: cfg.args.iter().any(|x| x == "--overlay"), fps: 0.0, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0,
         #[cfg(feature = "events")]
-        ev: open_events(&cfg.args, map_path) })
+        ev: None,
+        #[cfg(feature = "events")]
+        gui: None,
+        interactables,
+        interact_edge: app::interact::Edge::default() })
+}
+
+impl Session {
+    /// Abre `--events` en la primera sesión (las siguientes heredan el estado con `adopt_events`).
+    #[cfg(feature = "events")]
+    fn init_events(&mut self, args: &[String]) {
+        (self.ev, self.gui) = open_events(args, &self.map_path);
+    }
+    #[cfg(not(feature = "events"))]
+    fn init_events(&mut self, args: &[String]) {
+        if opt(args, "--events").is_some() {
+            println!("AVISO: --events necesita compilar con --features events; se ignora");
+        }
+    }
+    /// Recibe los eventos de la sesión anterior (cambio de mapa): el guion, el estado y el evento en curso siguen vivos.
+    #[cfg(feature = "events")]
+    fn adopt_events(&mut self, prev: Option<app::events_glue::EventGlue>, gui: Option<app::ui_glue::UiGlue>) {
+        self.ev = prev;
+        self.gui = gui;
+        let name = std::path::Path::new(&self.map_path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if let Some(g) = &mut self.ev {
+            g.enter_map(&name);
+        }
+    }
 }
 
 impl Session {
     fn instances(&self) -> Vec<Instance<'_>> {
         let mut v = self.map.render_instances();
-        if let Some(d) = &self.digi {
+        if let Some(d) = &self.companion {
             v.push(Instance { model: &d.model, xf: None });
         }
         if !self.game.free {
@@ -320,15 +401,37 @@ impl Session {
         }
         v
     }
-    /// Actualiza lo que depende del renderizador antes de dibujar (paletas de huesos del Digimon).
+    /// Actualiza lo que depende del renderizador antes de dibujar (paletas de huesos del compañero).
     fn prep(&mut self, r: &Renderer) {
-        if let Some(d) = &self.digi {
+        if let Some(d) = &self.companion {
             d.pose(r);
         }
         self.map.animate(r, self.t);
     }
     fn extras(&self) -> Extras<'_> {
-        Extras { lights: if self.lights_on { &self.lights } else { &[] }, post: self.post, tiles: self.tiles, overlay: self.overlay_on.then_some(&self.overlay) }
+        self.extras_ui(None)
+    }
+    /// Como `extras` con la capa de interfaz ya construida (`build_ui` + `ui_layer`).
+    fn extras_ui<'a>(&'a self, ui: Option<&'a render::UiLayer<'a>>) -> Extras<'a> {
+        Extras { lights: if self.lights_on { &self.lights } else { &[] }, post: self.post, tiles: self.tiles, overlay: self.overlay_on.then_some(&self.overlay), ui }
+    }
+    /// Reconstruye la capa de interfaz (diálogos, HUD) para una pantalla de `w` x `h` píxeles.
+    #[cfg(feature = "events")]
+    fn build_ui(&mut self, (w, h): (u32, u32)) {
+        if let Some(g) = &mut self.gui {
+            g.build(w, h);
+        }
+    }
+    #[cfg(not(feature = "events"))]
+    fn build_ui(&mut self, _size: (u32, u32)) {}
+    /// La capa construida por `build_ui`, si hay interfaz.
+    #[cfg(feature = "events")]
+    fn ui_layer(&self) -> Option<render::UiLayer<'_>> {
+        self.gui.as_ref().map(|g| g.ui.layer())
+    }
+    #[cfg(not(feature = "events"))]
+    fn ui_layer(&self) -> Option<render::UiLayer<'_>> {
+        None
     }
     /// Reconstruye el panel del inspector con los datos actuales (tamaño de pantalla `size`, para escalar el texto).
     fn build_overlay(&mut self, r: &Renderer, (_w, h): (u32, u32)) {
@@ -401,8 +504,30 @@ impl Session {
         }
     }
     /// Un fotograma de simulación a 60 Hz con la entrada `inp`.
-    fn step(&mut self, dt: f32, inp: Input) {
+    /// `ui_in` es la entrada de la interfaz (teclado/mando/guion): mientras haya un diálogo o una elección el
+    /// movimiento y la interacción quedan bloqueados.
+    fn step(&mut self, dt: f32, inp: Input, ui_in: &input::Input) {
+        #[cfg(feature = "events")]
+        let blocked = self.gui.as_mut().is_some_and(|g| g.update(ui_in, dt));
+        #[cfg(not(feature = "events"))]
+        let blocked = {
+            let _ = ui_in;
+            false
+        };
+        // el flanco se sigue la tecla aunque la interfaz esté activa: cerrar un diálogo con la acción no la dispara de nuevo
+        let pressed = self.interact_edge.pressed(inp.interact) && !blocked;
+        let inp = if blocked { Input::default() } else { inp };
         self.held = inp;
+        if pressed && !self.game.free {
+            let body = self.game.pos() + Vec3::Y * 0.9;
+            if let Some(it) = app::interact::nearest(&self.interactables, body) {
+                println!("[interact] {}", it.area.event);
+                #[cfg(feature = "events")]
+                if let Some(g) = &mut self.ev {
+                    g.on_interact(&it.area.event);
+                }
+            }
+        }
         for ev in self.game.update(dt, &inp) {
             println!("[trigger] {ev}");
             #[cfg(feature = "events")]
@@ -425,7 +550,7 @@ impl Session {
         let d = ((p.x - self.last_xz.0).powi(2) + (p.z - self.last_xz.1).powi(2)).sqrt();
         self.last_xz = (p.x, p.z);
         self.walk += d * 4.6; // ~1,4 rad por metro: zancada corta de personaje bajito
-        if let Some(dg) = &mut self.digi {
+        if let Some(dg) = &mut self.companion {
             let h = self.game.heading;
             let target = p + Vec3::new(h.sin() * 0.2 + h.cos() * 1.1, 0.0, h.cos() * 0.2 - h.sin() * 1.1);
             let quieto = inp.fwd == 0.0 && inp.right == 0.0;
@@ -479,7 +604,9 @@ impl Session {
             r.gpu_timing.set(false);
             self.build_overlay(r, (w, h));
         }
-        let img = r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &self.extras());
+        self.build_ui((w, h));
+        let layer = self.ui_layer();
+        let img = r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &self.extras_ui(layer.as_ref()));
         std::fs::write(path, encode_png(w, h, &img)).unwrap();
         println!("captura escrita: {path} ({w}x{h})");
     }
@@ -529,7 +656,15 @@ fn maybe_switch(s: &mut Session, r: &mut Renderer, cfg: &Cfg) {
     if let Some((path, sp)) = s.next.take() {
         println!("cambio de mapa -> {path} (spawn {:?})", sp);
         match make_session(r, cfg, &path, sp.as_deref()) {
-            Ok(n) => *s = n,
+            Ok(n) => {
+                #[cfg(feature = "events")]
+                let n = {
+                    let mut n = n;
+                    n.adopt_events(s.ev.take(), s.gui.take());
+                    n
+                };
+                *s = n;
+            }
             Err(e) => println!("ERROR al cambiar de mapa: {e}"),
         }
     }
@@ -581,7 +716,7 @@ fn record_walk(s: &mut Session, r: &mut Renderer, cfg: &Cfg, dir: &str) {
             for k in keys {
                 s.press(&k);
             }
-            s.step(dt * speed, cfg.script.held(t));
+            s.step(dt * speed, cfg.script.held(t), &cfg.script.ui_input(t));
             maybe_switch(s, r, cfg); // el controlador normaliza la entrada: se camina más despacio ralentizando su reloj
             t += dt;
         }
@@ -601,6 +736,7 @@ fn headless(cfg: Cfg) {
     let mut r = Renderer::new().expect("wgpu");
     println!("GPU: {}", r.adapter_name);
     let mut s = make_session(&mut r, &cfg, &cfg.map, None).unwrap_or_else(|e| panic!("{e}"));
+    s.init_events(&cfg.args);
     if let Some(dir) = opt(&cfg.args, "--record") {
         record(&mut s, &r, &cfg, &dir);
         return;
@@ -624,7 +760,7 @@ fn headless(cfg: Cfg) {
         for k in keys {
             s.press(&k);
         }
-        s.step(dt, cfg.script.held(t));
+        s.step(dt, cfg.script.held(t), &cfg.script.ui_input(t));
         maybe_switch(&mut s, &mut r, &cfg);
         if render_all {
             s.render_discard(&r, cfg.size);
@@ -680,7 +816,8 @@ impl State {
         let cfg_surf = r.configure_surface(&surface, size.width, size.height);
         println!("ventana {}x{}, formato de superficie {:?}", cfg_surf.width, cfg_surf.height, cfg_surf.format);
         let presenter = r.make_presenter(cfg_surf.format);
-        let s = make_session(&mut r, cfg, &cfg.map, None)?;
+        let mut s = make_session(&mut r, cfg, &cfg.map, None)?;
+        s.init_events(&cfg.args);
         let mut st = State { window, surface, cfg_surf, presenter, r, s, inp: input::Input::new(), last: Instant::now(), fps_t: Instant::now(), fps_n: 0, grabbed: false };
         if cfg.frames.is_none() && cfg.screenshot.is_none() {
             st.grab(true);
@@ -697,7 +834,7 @@ impl State {
 
     fn input(&self) -> Input {
         let ax = self.inp.axes();
-        let mut inp = Input { fwd: ax.move_y, right: ax.move_x, up: ax.vertical, jump: self.inp.held(input::Action::Jump) };
+        let mut inp = Input { fwd: ax.move_y, right: ax.move_x, up: ax.vertical, jump: self.inp.held(input::Action::Jump), interact: self.inp.held(input::Action::Interact) };
         if self.s.game.free {
             inp.jump = false;
         } else {
@@ -710,6 +847,7 @@ impl State {
         let now = Instant::now();
         let dt = if cfg.frames.is_some() { 1.0 / 60.0 } else { now.duration_since(self.last).as_secs_f32().min(0.1) };
         self.last = now;
+        let mut ui_in_script = None;
         let inp = if cfg.script.0.is_empty() {
             self.inp.poll();
             let (dy, dp) = self.inp.look_delta(dt);
@@ -726,16 +864,19 @@ impl State {
             for k in keys {
                 self.s.press(&k);
             }
+            ui_in_script = Some(cfg.script.ui_input(t));
             cfg.script.held(t)
         };
-        self.s.step(dt, inp);
+        self.s.step(dt, inp, ui_in_script.as_ref().unwrap_or(&self.inp));
         maybe_switch(&mut self.s, &mut self.r, cfg);
         let (w, h) = (self.cfg_surf.width, self.cfg_surf.height);
         self.r.anim_time.set(self.s.t);
         self.s.prep(&self.r);
         self.r.gpu_timing.set(self.s.overlay_on);
         self.s.build_overlay(&self.r, (w, h));
-        let ok = self.r.render_to_surface(&self.surface, &self.presenter, &self.s.instances(), &self.s.env, &self.s.game.camera(), w, h, &self.s.extras());
+        self.s.build_ui((w, h));
+        let layer = self.s.ui_layer();
+        let ok = self.r.render_to_surface(&self.surface, &self.presenter, &self.s.instances(), &self.s.env, &self.s.game.camera(), w, h, &self.s.extras_ui(layer.as_ref()));
         if !ok {
             let size = self.window.inner_size();
             self.cfg_surf = self.r.configure_surface(&self.surface, size.width, size.height);
@@ -793,6 +934,13 @@ impl ApplicationHandler for App {
                     KeyCode::Space => st.inp.set_key(input::Key::Space, down),
                     KeyCode::ShiftLeft | KeyCode::ShiftRight => st.inp.set_key(input::Key::Shift, down),
                     KeyCode::KeyE => st.inp.set_key(input::Key::E, down),
+                    KeyCode::ArrowUp => st.inp.set_key(input::Key::Up, down),
+                    KeyCode::ArrowDown => st.inp.set_key(input::Key::Down, down),
+                    KeyCode::ArrowLeft => st.inp.set_key(input::Key::Left, down),
+                    KeyCode::ArrowRight => st.inp.set_key(input::Key::Right, down),
+                    KeyCode::Enter | KeyCode::NumpadEnter => st.inp.set_key(input::Key::Enter, down),
+                    KeyCode::Backspace => st.inp.set_key(input::Key::Backspace, down),
+                    KeyCode::KeyX => st.inp.set_key(input::Key::X, down),
                     KeyCode::F1 if down && !event.repeat => st.s.press("f1"),
                     KeyCode::F2 if down && !event.repeat => st.s.press("f2"),
                     KeyCode::F3 if down && !event.repeat => st.s.press("f3"),
@@ -838,6 +986,7 @@ fn main() {
         std::process::exit(2)
     });
     let cfg = Cfg { map, screenshot: opt(&a, "--screenshot"), frames: opt(&a, "--frames").map(|s| s.parse().expect("--frames N")), script, size, gamedata: opt(&a, "--gamedata").unwrap_or(DEFAULT_GAMEDATA.into()), bench: opt(&a, "--bench").map(|s| s.parse().expect("--bench N")), args: a.clone() };
+    warn_deprecated(&a);
     let want_window = a.iter().any(|x| x == "--window") || !(a.iter().any(|x| x == "--headless") || cfg.screenshot.is_some());
     if !want_window {
         return headless(cfg);

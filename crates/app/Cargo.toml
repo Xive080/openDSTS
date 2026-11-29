@@ -16,7 +16,8 @@ glam = "0.29"
 winit = "0.30"
 events = { path = "../events", optional = true }
 state = { path = "../state", optional = true }
+ui = { path = "../ui", optional = true }
 
 [features]
 gamepad = ["input/gamepad"]
-events = ["dep:events", "dep:state"]
+events = ["dep:events", "dep:state", "dep:ui"]

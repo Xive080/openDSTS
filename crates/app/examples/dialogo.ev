@@ -1,0 +1,20 @@
+# Guion de ejemplo SINTETICO para probar la interfaz de eventos (diálogo + elección + comandos).
+# Uso: app MAPA.dmap --headless --events crates/app/examples/dialogo.ev --hud vida=100 --script "enter@1-1.1;enter@1.5-1.6;..."
+# Al cargar el mapa (cualquier nombre) 'when enter' no coincide: se dispara con el trigger 'entrada_zona' o a mano.
+define var vida 64
+define var monedas 0
+event saludo
+  when enter prueba_gltf.dmap
+  say "Ana" "Hola, viajera. {color:#ffd166}Bienvenida{/} al taller."
+  choice "Que quieres hacer?" tomar=tomar mirar=mirar irse=irse
+  label tomar
+  give moneda 5
+  add var monedas 5
+  say "Ana" "Toma unas monedas."
+  end
+  label mirar
+  say "" "No hay nada mas que ver."
+  end
+  label irse
+  marca_juego salida
+  say "Ana" "Hasta luego."

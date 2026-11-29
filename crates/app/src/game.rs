@@ -13,6 +13,8 @@ pub struct Input {
     /// Solo cámara libre: subir/bajar.
     pub up: f32,
     pub jump: bool,
+    /// Tecla o botón de acción mantenido (la pulsación se detecta fuera, con `interact::Edge`).
+    pub interact: bool,
 }
 
 /// Velocidad de carrera del personaje (m/s) y de la cámara libre.
@@ -188,7 +190,7 @@ mod tests {
     fn correr(g: &mut Game, secs: f32, inp: Input) -> Vec<String> {
         (0..(secs * 60.0) as usize).flat_map(|_| g.update(1.0 / 60.0, &inp)).collect()
     }
-    const ADELANTE: Input = Input { fwd: 1.0, right: 0.0, up: 0.0, jump: false };
+    const ADELANTE: Input = Input { fwd: 1.0, right: 0.0, up: 0.0, jump: false, interact: false };
 
     #[test]
     fn dos_instancias_del_mismo_modelo_sostienen_al_jugador() {

@@ -1,6 +1,6 @@
 //! Guion de entrada simulada para `--script`. Sintaxis: órdenes separadas por `;`.
 //!
-//! * `w@0-2`: mantener la tecla (`w a s d space up down`) entre los segundos 0 y 2.
+//! * `w@0-2`: mantener la tecla (`w a s d e space up down enter x`; `enter`/`x` solo afectan a la interfaz; `e` es la acción de interactuar) entre los segundos 0 y 2.
 //! * `yaw@1=90`, `pitch@1=-10`: girar la cámara esos grados en el segundo 1 (un solo golpe).
 //! * `f1@3`, `f2@3`, `f3@3` (inspector), `f7@3` (cámara libre): pulsar la tecla de función en el segundo 3.
 
@@ -33,7 +33,7 @@ impl Script {
                     out.push(if key == "yaw" { Event::Look { t, dyaw: v, dpitch: 0.0 } } else { Event::Look { t, dyaw: 0.0, dpitch: v } });
                 }
                 "f1" | "f2" | "f3" | "f7" => out.push(Event::Press { key, t: num(rest)? }),
-                "w" | "a" | "s" | "d" | "space" | "up" | "down" => {
+                "w" | "a" | "s" | "d" | "e" | "space" | "up" | "down" | "enter" | "x" => {
                     let (a, b) = rest.split_once('-').ok_or(format!("`{cmd}`: use {key}@inicio-fin"))?;
                     let (t0, t1) = (num(a)?, num(b)?);
                     if t1 < t0 {
@@ -51,7 +51,18 @@ impl Script {
     pub fn held(&self, t: f32) -> Input {
         let on = |k: &str| self.0.iter().any(|e| matches!(e, Event::Hold { key, t0, t1 } if key == k && t >= *t0 && t < *t1));
         let ax = |p: &str, n: &str| on(p) as i32 as f32 - on(n) as i32 as f32;
-        Input { fwd: ax("w", "s"), right: ax("d", "a"), up: ax("up", "down"), jump: on("space") }
+        Input { fwd: ax("w", "s"), right: ax("d", "a"), up: ax("up", "down"), jump: on("space"), interact: on("e") }
+    }
+
+    /// Teclas de la interfaz mantenidas en `t` como un `input::Input` (para el crate `ui`: confirmar = e/space/enter,
+    /// cancelar = x, arriba/abajo = up/down o w/s).
+    pub fn ui_input(&self, t: f32) -> input::Input {
+        let on = |k: &str| self.0.iter().any(|e| matches!(e, Event::Hold { key, t0, t1 } if key == k && t >= *t0 && t < *t1));
+        let mut i = input::Input::new();
+        for (name, k) in [("w", input::Key::W), ("a", input::Key::A), ("s", input::Key::S), ("d", input::Key::D), ("e", input::Key::E), ("space", input::Key::Space), ("up", input::Key::Up), ("down", input::Key::Down), ("enter", input::Key::Enter), ("x", input::Key::X)] {
+            i.set_key(k, on(name));
+        }
+        i
     }
 
     /// Giros de cámara (yaw, pitch en radianes) y teclas de función con `t0 <= t < t1`.
@@ -90,6 +101,15 @@ mod tests {
     }
 
     #[test]
+    fn teclas_de_interfaz_del_guion() {
+        let s = Script::parse("enter@1-1.1; x@2-2.1; down@3-4").unwrap();
+        assert!(s.ui_input(1.05).ui_held(input::UiAction::Confirm));
+        assert!(!s.ui_input(1.5).ui_held(input::UiAction::Confirm));
+        assert!(s.ui_input(2.05).ui_held(input::UiAction::Cancel));
+        assert!(s.ui_input(3.5).ui_held(input::UiAction::Down));
+    }
+
+    #[test]
     fn evento_en_el_limite_de_un_fotograma_no_se_pierde() {
         let s = Script::parse("f3@0.1; yaw@0.5=10").unwrap();
         let dt = 1.0 / 60.0;
@@ -101,7 +121,7 @@ mod tests {
 
     #[test]
     fn errores() {
-        assert!(Script::parse("x@0-1").is_err());
+        assert!(Script::parse("q@0-1").is_err());
         assert!(Script::parse("w@2-1").is_err());
         assert!(Script::parse("w").is_err());
         assert!(Script::parse("yaw@1").is_err());
