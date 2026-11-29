@@ -9,5 +9,11 @@ render = { path = "../render" }
 world = { path = "../world" }
 collide = { path = "../collide" }
 gltf = { path = "../gltf" }
+anim = { path = "../anim" }
+geom = { path = "../geom" }
+input = { path = "../input", default-features = false }
 glam = "0.29"
 winit = "0.30"
+
+[features]
+gamepad = ["input/gamepad"]

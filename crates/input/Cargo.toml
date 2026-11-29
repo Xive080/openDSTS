@@ -1,0 +1,12 @@
+[package]
+name = "input"
+edition.workspace = true
+version.workspace = true
+description = "Acciones abstractas de entrada: teclado, raton y mando (gilrs)"
+
+[dependencies]
+gilrs = { version = "0.11", optional = true }
+
+[features]
+default = []
+gamepad = ["dep:gilrs"]
