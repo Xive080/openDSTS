@@ -5,6 +5,45 @@
 pub type Quat = [f32; 4]; // xyzw
 pub type Vec3 = [f32; 3];
 
+pub mod animator;
+pub mod blend;
+pub mod clip;
+pub mod graph;
+pub mod pose;
+pub mod skeleton;
+pub mod text;
+
+pub use animator::{AnimEvent, Animator, RootMotion, StepResult};
+pub use clip::{Clip, Interp, JointTrack, Track};
+pub use graph::Graph;
+pub use skeleton::Skeleton;
+
+/// Error de animación con mensaje claro (formato, enlace o uso).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimError(pub String);
+impl AnimError {
+    pub fn new(m: impl Into<String>) -> Self {
+        AnimError(m.into())
+    }
+}
+impl std::fmt::Display for AnimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for AnimError {}
+
+impl Graph {
+    /// Lee un `animgraph 1`.
+    pub fn parse(text: &str) -> Result<Graph, AnimError> {
+        text::parse(text)
+    }
+    /// Serializa a `animgraph 1`.
+    pub fn to_text(&self) -> String {
+        text::to_text(self)
+    }
+}
+
 /// Orden de composición reposo/delta. CONFIRMED (Fase 53, RenderDoc): `RestDelta` es el correcto (error por hueso ~2e-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {

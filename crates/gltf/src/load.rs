@@ -434,21 +434,16 @@ pub(crate) fn parse(bytes: &[u8], base: Option<&Path>) -> Result<Scene> {
                 return Err(inv("componentes de salida de animación"));
             }
             let cubic = interp == "CUBICSPLINE";
-            // CUBICSPLINE: se conserva solo el valor (tangentes descartadas) y se interpola lineal.
+            // CUBICSPLINE: se conservan las 3 entradas por clave (tangente de entrada, valor, tangente de salida).
             if cnt != if cubic { times.len() * 3 } else { times.len() } {
                 return Err(inv("input/output de animación con distinta cuenta"));
             }
-            let values: Vec<[f32; 4]> = (0..times.len())
-                .map(|i| {
-                    let e = if cubic { i * 3 + 1 } else { i };
-                    std::array::from_fn(|k| if k < want { raw[e * want + k] as f32 } else { 0.0 })
-                })
-                .collect();
+            let values: Vec<[f32; 4]> = (0..cnt).map(|e| std::array::from_fn(|k| if k < want { raw[e * want + k] as f32 } else { 0.0 })).collect();
             if node >= n_nodes {
                 return Err(inv("canal con nodo inexistente"));
             }
             anim.duration = times.iter().copied().fold(anim.duration, f32::max);
-            anim.channels.push(Channel { node, path, interpolation: if interp == "STEP" { Interpolation::Step } else { Interpolation::Linear }, times, values });
+            anim.channels.push(Channel { node, path, interpolation: match interp { "STEP" => Interpolation::Step, "CUBICSPLINE" => Interpolation::CubicSpline, _ => Interpolation::Linear }, times, values });
         }
         animations.push(anim);
     }

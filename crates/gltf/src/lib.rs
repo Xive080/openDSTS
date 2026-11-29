@@ -8,6 +8,7 @@
 //! * Use [`to_engine_space`] con una [`AxisConvention`] para pasar al espacio del motor.
 
 mod convert;
+pub mod clip;
 mod load;
 pub mod math;
 pub mod obj;
@@ -181,6 +182,8 @@ pub enum ChannelPath {
 pub enum Interpolation {
     Linear,
     Step,
+    /// CUBICSPLINE de glTF: `values` tiene 3 entradas por clave `[tangente_entrada, valor, tangente_salida]`.
+    CubicSpline,
 }
 
 /// Canal de animación: `values[i]` es xyz0 (traslación/escala) o xyzw (rotación).

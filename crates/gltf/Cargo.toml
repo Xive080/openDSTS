@@ -5,6 +5,7 @@ version.workspace = true
 description = "Cargador glTF 2.0 / GLB puro (sin wgpu) para el motor"
 
 [dependencies]
+anim = { path = "../anim" }
 serde_json = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

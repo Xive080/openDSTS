@@ -24,23 +24,39 @@ fn slerp(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
 impl Channel {
     /// Valor interpolado en `t` (se sujeta a los extremos). None si el canal está vacío.
     pub fn sample(&self, t: f32) -> Option<[f32; 4]> {
-        let n = self.times.len().min(self.values.len());
+        let cubic = self.interpolation == Interpolation::CubicSpline;
+        let n = if cubic { self.times.len().min(self.values.len() / 3) } else { self.times.len().min(self.values.len()) };
+        let val = |i: usize| if cubic { self.values[i * 3 + 1] } else { self.values[i] };
         if n == 0 {
             return None;
         }
         if t <= self.times[0] || n == 1 {
-            return Some(self.values[0]);
+            return Some(val(0));
         }
         if t >= self.times[n - 1] {
-            return Some(self.values[n - 1]);
+            return Some(val(n - 1));
         }
         let i = self.times[..n].partition_point(|&x| x <= t) - 1;
         let (t0, t1) = (self.times[i], self.times[i + 1]);
-        let (a, b) = (self.values[i], self.values[i + 1]);
+        let (a, b) = (val(i), val(i + 1));
         if self.interpolation == Interpolation::Step || t1 <= t0 {
             return Some(a);
         }
         let u = (t - t0) / (t1 - t0);
+        if cubic {
+            // Hermite de glTF: tangentes escaladas por el intervalo de tiempo
+            let dt = t1 - t0;
+            let (out0, in1) = (self.values[i * 3 + 2], self.values[(i + 1) * 3]);
+            let (u2, u3) = (u * u, u * u * u);
+            let r: [f32; 4] = std::array::from_fn(|k| {
+                (2.0 * u3 - 3.0 * u2 + 1.0) * a[k] + (u3 - 2.0 * u2 + u) * dt * out0[k] + (-2.0 * u3 + 3.0 * u2) * b[k] + (u3 - u2) * dt * in1[k]
+            });
+            if self.path == ChannelPath::Rotation {
+                let nn = r.iter().map(|x| x * x).sum::<f32>().sqrt();
+                return Some(if nn > 0.0 { r.map(|x| x / nn) } else { [0.0, 0.0, 0.0, 1.0] });
+            }
+            return Some(r);
+        }
         Some(match self.path {
             ChannelPath::Rotation => slerp(a, b, u),
             _ => std::array::from_fn(|k| a[k] + (b[k] - a[k]) * u),
