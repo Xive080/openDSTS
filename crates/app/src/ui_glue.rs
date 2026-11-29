@@ -21,6 +21,8 @@ pub struct UiGlue {
     pub host: UiHostHandle,
     pub nav: UiNav,
     pub hud: Rc<RefCell<Hud>>,
+    /// Acciones de interfaz del último fotograma (para sonidos de interfaz).
+    pub last_actions: Vec<input::UiAction>,
 }
 
 fn opt(args: &[String], k: &str) -> Option<String> {
@@ -57,7 +59,7 @@ impl UiGlue {
             }
         }
         let (host, handle) = UiHost::new();
-        (UiGlue { ui, host: handle, nav: UiNav::new(), hud: Rc::new(RefCell::new(hud)) }, Box::new(host))
+        (UiGlue { ui, host: handle, nav: UiNav::new(), hud: Rc::new(RefCell::new(hud)), last_actions: Vec::new() }, Box::new(host))
     }
 
     /// Toma los valores actuales para el HUD (al empezar o tras cargar).
@@ -76,6 +78,7 @@ impl UiGlue {
         let actions = self.nav.update(input, dt);
         let blocked = self.host.active();
         self.host.update(&actions, dt);
+        self.last_actions = actions;
         self.hud.borrow_mut().tick(dt);
         for c in self.host.unhandled() {
             println!("[evento] comando del juego sin implementar: {c}");

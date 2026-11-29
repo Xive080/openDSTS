@@ -454,6 +454,10 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
             }
             Kind::Custom { tag } => {
                 let Some(sub) = tag.strip_prefix("proc:") else {
+                    // `custom emitter`: punto sin geometría que usan otras capas (p. ej. audio con `prop sound`)
+                    if tag == "emitter" {
+                        continue;
+                    }
                     warnings.push(format!("{}: tipo custom `{tag}` desconocido; se ignora", e.name));
                     continue;
                 };

@@ -7,8 +7,12 @@
 //!   usa cruceta y botones) y bloquean el movimiento; `--events-console` los imprime por consola y elige siempre la primera opción.
 //!   Con eventos: --ui-theme tema.dtheme, --ui-font fuente.ttf (sin ella, fuente bitmap incrustada) y --hud VAR=MAX (barra de una variable).
 //!   --companion ID [--companion-idle ANIM] [--companion-run ANIM]: modelo con huesos que sigue al protagonista (sin la bandera no hay compañero;
-//!   --no-companion lo desactiva; --digimon y --no-digimon siguen funcionando pero están obsoletas).
+//!   --no-companion lo desactiva).
 //!   Interacción: la tecla E (o el botón de acción) junto a un trigger del mapa con `prop interact true` dispara `when interact EVENTO` (ver `app::interact`).
+//!   Audio (feature `audio`, crate `audio`; con `device` sale por el altavoz, sin ella solo a WAV/nulo): --audio-null (por defecto en --headless),
+//!   --audio-wav fichero.wav (escribe el audio de la sesión), --music [ID=]ruta y --sfx [ID=]ruta (pistas que da el juego; la primera --music suena
+//!   en bucle), --audio-ui move=ID,confirm=ID,cancel=ID, --bus-volume BUS=N. Entidades con `prop sound ID` suenan en 3D (ver `app::audio_glue`);
+//!   con --events los guiones tienen play/music/stop_music/volume.
 //!   --overlay: el inspector arranca visible (también sale en --screenshot y --headless).
 //!   Luces/postproceso por línea de órdenes: --night --no-lights --no-tiles --lights N --no-bloom --bloom x --exposure x
 //!   --saturation x --contrast x --tint r,g,b (ver `render::FrameOpts`).
@@ -24,7 +28,7 @@ use app::game::{Game, Input};
 use app::script::Script;
 use glam::{Mat4, Vec3};
 use render::map::{self, MapScene};
-use render::{assets::Assets, inspector::{draw_inspector, InspectorData}, Overlay, png::encode_png, proc::MeshBuilder, Env, Extras, FrameOpts, Instance, Light, Model, Post, ProcMaterial, Renderer, DEFAULT_GAMEDATA};
+use render::{assets::Assets, inspector::{draw_inspector, InspectorData}, Overlay, png::encode_png, proc::MeshBuilder, Env, Extras, FrameOpts, Instance, Light, Model, Post, ProcMaterial, Renderer};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -45,7 +49,7 @@ struct Cfg {
     frames: Option<u32>,
     script: Script,
     size: (u32, u32),
-    gamedata: String,
+    gamedata: Option<String>,
     bench: Option<u32>,
     args: Vec<String>,
 }
@@ -176,6 +180,12 @@ struct Session {
     /// Entidades con las que se interactúa (triggers con `prop interact`) y detector de pulsación de la acción.
     interactables: Vec<app::interact::Interactable>,
     interact_edge: app::interact::Edge,
+    /// Audio de la sesión (`--audio-*`, feature `audio`); sobrevive al cambio de mapa.
+    #[cfg(feature = "audio")]
+    audio: Option<app::audio_glue::AudioGlue>,
+    /// Emisores sonoros de este mapa (entidades con `prop sound`).
+    #[cfg(feature = "audio")]
+    emitters: Vec<app::audio_glue::EmitterDef>,
 }
 
 /// Personaje provisional: cilindro con un "morro" que marca el frente (+Z local).
@@ -189,26 +199,14 @@ fn player_model(r: &mut Renderer, assets: &mut Assets) -> Model {
     let strip = b.to_strip().expect("personaje");
     r.upload_mesh(assets, b.verts, &strip, &ProcMaterial { color: [0.95, 0.45, 0.15, 1.0], ..Default::default() })
 }
-/// Banderas obsoletas y su sustituta (se aceptan con aviso).
-const DEPRECATED_FLAGS: &[(&str, &str)] = &[("--digimon", "--companion"), ("--no-digimon", "--no-companion")];
-
-/// Avisa de las banderas obsoletas presentes en `args`.
-fn warn_deprecated(args: &[String]) {
-    for (old, new) in DEPRECATED_FLAGS {
-        if args.iter().any(|a| a == old) {
-            println!("AVISO: {old} está obsoleta; use {new}");
-        }
-    }
-}
-
-/// Id del compañero pedido con `--companion ID` (o la bandera obsoleta `--digimon ID`);
-/// `--no-companion` (o `--no-digimon`) lo desactiva. Sin bandera no hay compañero: el motor no
+/// Id del compañero pedido con `--companion ID`;
+/// `--no-companion` lo desactiva. Sin bandera no hay compañero: el motor no
 /// conoce ningún modelo por defecto.
 fn companion_id(args: &[String]) -> Option<String> {
-    if args.iter().any(|a| a == "--no-companion" || a == "--no-digimon") {
+    if args.iter().any(|a| a == "--no-companion") {
         return None;
     }
-    opt(args, "--companion").or_else(|| opt(args, "--digimon"))
+    opt(args, "--companion")
 }
 
 fn collide_params() -> collide::ControllerParams {
@@ -217,7 +215,7 @@ fn collide_params() -> collide::ControllerParams {
 
 /// `--events guion.ev` (feature `events`): carga el guion de eventos de la sesión.
 #[cfg(feature = "events")]
-fn open_events(args: &[String], map_path: &str) -> (Option<app::events_glue::EventGlue>, Option<app::ui_glue::UiGlue>) {
+fn open_events(args: &[String], map_path: &str, wrap: &dyn Fn(Box<dyn events::EventHost>) -> Box<dyn events::EventHost>) -> (Option<app::events_glue::EventGlue>, Option<app::ui_glue::UiGlue>) {
     let Some(p) = opt(args, "--events") else { return (None, None) };
     let name = std::path::Path::new(map_path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     // Por defecto los diálogos salen en pantalla (crate ui); `--events-console` vuelve al anfitrión de consola.
@@ -227,6 +225,7 @@ fn open_events(args: &[String], map_path: &str) -> (Option<app::events_glue::Eve
         let (g, h) = app::ui_glue::UiGlue::new(args);
         (Some(g), h)
     };
+    let host = wrap(host);
     match app::events_glue::EventGlue::open_with(&p, &name, host) {
         Ok(mut g) => {
             if let Some(gui) = &gui {
@@ -245,7 +244,7 @@ fn open_events(args: &[String], map_path: &str) -> (Option<app::events_glue::Eve
 fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<&str>) -> Result<Session, String> {
     let src = std::fs::read_to_string(map_path).map_err(|e| format!("{map_path}: {e}"))?;
     let world = world::World::parse(&src).map_err(|e| format!("{map_path}: {e}"))?;
-    let mut assets = Assets::open_gamedata(&cfg.gamedata).map_err(|e| format!("gamedata: {e}"))?;
+    let mut assets = match &cfg.gamedata { Some(d) => Assets::open_gamedata(d).map_err(|e| format!("gamedata: {e}"))?, None => { eprintln!("AVISO: sin --gamedata ni ENGINE_GAMEDATA: solo recursos propios del motor"); Assets::open_gamedata("").map_err(|e| format!("gamedata: {e}"))? } };
     let base = std::path::Path::new(map_path).parent().unwrap_or(std::path::Path::new("."));
     let t0 = Instant::now();
     let mut map = map::load_map(r, &mut assets, &world, base);
@@ -291,8 +290,8 @@ fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<
     let (normal_triggers, interactables) = app::interact::split_triggers(&world, &map.triggers);
     let game = Game::with_world(mesh, normal_triggers, spawn, yaw);
     let player = player_model(r, &mut assets);
-    let hero_path = opt(&cfg.args, "--hero").unwrap_or_else(|| "/home/deck/DSTS-textures/maps/obj/protagonista.glb".into());
-    let hero = gltf::Gltf::load(std::path::Path::new(&hero_path)).ok().map(|sc| r.load_gltf(&sc, render::gltf_scene::GltfOptions::default()));
+    let hero_path = opt(&cfg.args, "--hero");
+    let hero = hero_path.and_then(|p| gltf::Gltf::load(std::path::Path::new(&p)).ok()).map(|sc| r.load_gltf(&sc, render::gltf_scene::GltfOptions::default()));
     let mut game = game;
     if hero.is_some() {
         game.cam_height = 1.15;
@@ -329,19 +328,59 @@ fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<
         #[cfg(feature = "events")]
         gui: None,
         interactables,
-        interact_edge: app::interact::Edge::default() })
+        interact_edge: app::interact::Edge::default(),
+        #[cfg(feature = "audio")]
+        audio: None,
+        #[cfg(feature = "audio")]
+        emitters: app::audio_glue::emitters_from_world(&world) })
 }
 
 impl Session {
     /// Abre `--events` en la primera sesión (las siguientes heredan el estado con `adopt_events`).
     #[cfg(feature = "events")]
     fn init_events(&mut self, args: &[String]) {
-        (self.ev, self.gui) = open_events(args, &self.map_path);
+        #[cfg(feature = "audio")]
+        let cmds = self.audio.as_ref().map(|a| a.commands());
+        #[cfg(feature = "audio")]
+        let wrap = move |h: Box<dyn events::EventHost>| -> Box<dyn events::EventHost> {
+            match &cmds {
+                Some(c) => Box::new(audio::AudioHost::with_commands(h, c.clone())),
+                None => h,
+            }
+        };
+        #[cfg(not(feature = "audio"))]
+        let wrap = |h: Box<dyn events::EventHost>| h;
+        (self.ev, self.gui) = open_events(args, &self.map_path, &wrap);
     }
     #[cfg(not(feature = "events"))]
     fn init_events(&mut self, args: &[String]) {
         if opt(args, "--events").is_some() {
             println!("AVISO: --events necesita compilar con --features events; se ignora");
+        }
+    }
+    /// Abre el audio (`--audio-*`, `--music`, `--sfx`) en la primera sesión y le da los emisores del mapa.
+    #[cfg(feature = "audio")]
+    fn init_audio(&mut self, args: &[String], headless: bool) {
+        match app::audio_glue::AudioGlue::new(args, headless) {
+            Ok(mut a) => {
+                a.set_emitters(self.emitters.clone());
+                self.audio = Some(a);
+            }
+            Err(e) => println!("AVISO: audio desactivado: {e}"),
+        }
+    }
+    #[cfg(not(feature = "audio"))]
+    fn init_audio(&mut self, args: &[String], _headless: bool) {
+        if ["--audio-null", "--audio-wav", "--music", "--sfx", "--audio-ui"].iter().any(|f| opt(args, f).is_some() || args.iter().any(|a| a == f)) {
+            println!("AVISO: las banderas de audio necesitan compilar con --features audio; se ignoran");
+        }
+    }
+    /// Recibe el audio de la sesión anterior (cambio de mapa): la música sigue y los emisores se renuevan.
+    #[cfg(feature = "audio")]
+    fn adopt_audio(&mut self, prev: Option<app::audio_glue::AudioGlue>) {
+        self.audio = prev;
+        if let Some(a) = &mut self.audio {
+            a.set_emitters(self.emitters.clone());
         }
     }
     /// Recibe los eventos de la sesión anterior (cambio de mapa): el guion, el estado y el evento en curso siguen vivos.
@@ -509,6 +548,10 @@ impl Session {
     fn step(&mut self, dt: f32, inp: Input, ui_in: &input::Input) {
         #[cfg(feature = "events")]
         let blocked = self.gui.as_mut().is_some_and(|g| g.update(ui_in, dt));
+        #[cfg(all(feature = "events", feature = "audio"))]
+        if let (Some(g), Some(a)) = (&self.gui, &mut self.audio) {
+            a.ui_actions(&g.last_actions, blocked);
+        }
         #[cfg(not(feature = "events"))]
         let blocked = {
             let _ = ui_in;
@@ -543,6 +586,11 @@ impl Session {
         #[cfg(feature = "events")]
         if let Some(g) = &mut self.ev {
             g.tick(dt as f64);
+        }
+        #[cfg(feature = "audio")]
+        if let Some(a) = &mut self.audio {
+            let c = self.game.camera();
+            a.update(dt, c.eye.to_array(), c.target.to_array());
         }
         self.t += dt;
         self.frame += 1;
@@ -663,6 +711,12 @@ fn maybe_switch(s: &mut Session, r: &mut Renderer, cfg: &Cfg) {
                     n.adopt_events(s.ev.take(), s.gui.take());
                     n
                 };
+                #[cfg(feature = "audio")]
+                let n = {
+                    let mut n = n;
+                    n.adopt_audio(s.audio.take());
+                    n
+                };
                 *s = n;
             }
             Err(e) => println!("ERROR al cambiar de mapa: {e}"),
@@ -736,6 +790,7 @@ fn headless(cfg: Cfg) {
     let mut r = Renderer::new().expect("wgpu");
     println!("GPU: {}", r.adapter_name);
     let mut s = make_session(&mut r, &cfg, &cfg.map, None).unwrap_or_else(|e| panic!("{e}"));
+    s.init_audio(&cfg.args, true);
     s.init_events(&cfg.args);
     if let Some(dir) = opt(&cfg.args, "--record") {
         record(&mut s, &r, &cfg, &dir);
@@ -779,6 +834,11 @@ fn headless(cfg: Cfg) {
         s.screenshot(&r, out, cfg.size);
         println!("un fotograma renderizado en {:.0} ms (incluye lectura a CPU)", t1.elapsed().as_secs_f32() * 1000.0);
     }
+    #[cfg(feature = "audio")]
+    if let Some(a) = &mut s.audio {
+        a.finish();
+        println!("audio: {} frames ({:.2} s) entregados", a.frames_out, a.frames_out as f64 / app::audio_glue::RATE as f64);
+    }
 }
 
 // ------------------------------------------------------------------ ventana
@@ -806,7 +866,7 @@ struct App {
 
 impl State {
     fn new(el: &ActiveEventLoop, cfg: &Cfg) -> Result<State, String> {
-        let attrs = Window::default_attributes().with_title("DSTS engine").with_inner_size(LogicalSize::new(cfg.size.0, cfg.size.1));
+        let attrs = Window::default_attributes().with_title("engine").with_inner_size(LogicalSize::new(cfg.size.0, cfg.size.1));
         let window = Arc::new(el.create_window(attrs).map_err(|e| format!("create_window: {e}"))?);
         let instance = Renderer::instance();
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("create_surface: {e}"))?;
@@ -817,6 +877,7 @@ impl State {
         println!("ventana {}x{}, formato de superficie {:?}", cfg_surf.width, cfg_surf.height, cfg_surf.format);
         let presenter = r.make_presenter(cfg_surf.format);
         let mut s = make_session(&mut r, cfg, &cfg.map, None)?;
+        s.init_audio(&cfg.args, false);
         s.init_events(&cfg.args);
         let mut st = State { window, surface, cfg_surf, presenter, r, s, inp: input::Input::new(), last: Instant::now(), fps_t: Instant::now(), fps_n: 0, grabbed: false };
         if cfg.frames.is_none() && cfg.screenshot.is_none() {
@@ -885,7 +946,7 @@ impl State {
         if self.fps_t.elapsed().as_secs_f32() >= 1.0 {
             self.s.fps = self.fps_n as f32 / self.fps_t.elapsed().as_secs_f32();
             let p = self.s.game.pos();
-            self.window.set_title(&format!("DSTS engine - {} fps - ({:.1}, {:.1}, {:.1})", self.fps_n, p.x, p.y, p.z));
+            self.window.set_title(&format!("engine - {} fps - ({:.1}, {:.1}, {:.1})", self.fps_n, p.x, p.y, p.z));
             if cfg.frames.is_some() {
                 println!("{} fps, pies=({:.2}, {:.2}, {:.2})", self.fps_n, p.x, p.y, p.z);
             }
@@ -985,8 +1046,7 @@ fn main() {
         eprintln!("--script: {e}");
         std::process::exit(2)
     });
-    let cfg = Cfg { map, screenshot: opt(&a, "--screenshot"), frames: opt(&a, "--frames").map(|s| s.parse().expect("--frames N")), script, size, gamedata: opt(&a, "--gamedata").unwrap_or(DEFAULT_GAMEDATA.into()), bench: opt(&a, "--bench").map(|s| s.parse().expect("--bench N")), args: a.clone() };
-    warn_deprecated(&a);
+    let cfg = Cfg { map, screenshot: opt(&a, "--screenshot"), frames: opt(&a, "--frames").map(|s| s.parse().expect("--frames N")), script, size, gamedata: render::gamedata_dir(opt(&a, "--gamedata")), bench: opt(&a, "--bench").map(|s| s.parse().expect("--bench N")), args: a.clone() };
     let want_window = a.iter().any(|x| x == "--window") || !(a.iter().any(|x| x == "--headless") || cfg.screenshot.is_some());
     if !want_window {
         return headless(cfg);

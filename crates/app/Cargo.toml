@@ -17,7 +17,14 @@ winit = "0.30"
 events = { path = "../events", optional = true }
 state = { path = "../state", optional = true }
 ui = { path = "../ui", optional = true }
+audio = { path = "../audio", optional = true }
 
 [features]
 gamepad = ["input/gamepad"]
 events = ["dep:events", "dep:state", "dep:ui"]
+# Audio (crate `audio`, solo std): --music/--sfx, comandos de audio en eventos, emisores del mapa. Sin dispositivo.
+audio = ["dep:audio"]
+# Salida a dispositivo real (cpal); necesita pkg-config y alsa-lib de desarrollo. NO verificada en esta maquina.
+device = ["audio", "audio/device"]
+# Decodificacion OGG Vorbis (lewton).
+ogg = ["audio", "audio/ogg"]
