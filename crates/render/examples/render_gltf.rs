@@ -46,7 +46,7 @@ fn main() {
     }
     env.lighting.apply_cli(&a);
     let lights = opts.collect(&[], (hi - lo).length() * 0.5, |_, _| lo.y);
-    let img = r.render_scene_ex(&model.render_instances(Mat4::IDENTITY), &env, &cam, w, h, &Extras { lights: &lights, post: opts.post, tiles: opts.tiles, overlay: None });
+    let img = r.render_scene_ex(&model.render_instances(Mat4::IDENTITY), &env, &cam, w, h, &Extras { lights: &lights, post: opts.post, tiles: opts.tiles, overlay: None, ui: None });
     std::fs::write(&out, encode_png(w, h, &img)).unwrap();
     println!("escrito {out}");
 }

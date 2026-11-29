@@ -17,6 +17,21 @@ pub enum Key {
     Down,
     Left,
     Right,
+    Enter,
+    Backspace,
+    /// Cancelar de la interfaz (la aplicacion puede reservar Escape para salir).
+    X,
+}
+
+/// Acciones abstractas de la interfaz (menus, dialogos, pantallas). Se obtienen con [`UiNav`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UiAction {
+    Up,
+    Down,
+    Left,
+    Right,
+    Confirm,
+    Cancel,
 }
 
 /// Acciones abstractas con estado "mantenida".
@@ -87,6 +102,11 @@ struct Pad {
     run: bool,
     interact: bool,
     descend: bool,
+    /// Cruceta: arriba, abajo, izquierda, derecha.
+    dpad: [bool; 4],
+    /// Confirmar / cancelar de la interfaz (botones sur / este).
+    confirm: bool,
+    cancel: bool,
 }
 
 pub struct Input {
@@ -172,8 +192,19 @@ impl Input {
                     EventType::ButtonPressed(b, _) | EventType::ButtonReleased(b, _) => {
                         let d = matches!(ev.event, EventType::ButtonPressed(..));
                         match b {
-                            Button::South => self.pad.jump = d,
-                            Button::West | Button::East => self.pad.interact = d,
+                            Button::South => {
+                                self.pad.jump = d;
+                                self.pad.confirm = d;
+                            }
+                            Button::East => {
+                                self.pad.interact = d;
+                                self.pad.cancel = d;
+                            }
+                            Button::West => self.pad.interact = d,
+                            Button::DPadUp => self.pad.dpad[0] = d,
+                            Button::DPadDown => self.pad.dpad[1] = d,
+                            Button::DPadLeft => self.pad.dpad[2] = d,
+                            Button::DPadRight => self.pad.dpad[3] = d,
                             Button::LeftTrigger | Button::LeftTrigger2 | Button::RightTrigger2 => self.pad.run = d,
                             Button::RightTrigger => self.pad.descend = d,
                             _ => {}
@@ -183,6 +214,28 @@ impl Input {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Fija la cruceta (arriba, abajo, izquierda, derecha) y los botones confirmar/cancelar (pruebas y otros backends).
+    pub fn set_pad_ui(&mut self, dpad: [bool; 4], confirm: bool, cancel: bool) {
+        self.pad.dpad = dpad;
+        self.pad.confirm = confirm;
+        self.pad.cancel = cancel;
+    }
+
+    /// ¿Está mantenida ahora esta acción de interfaz? Teclado (flechas, W/A/S/D, Enter/Espacio/E = confirmar,
+    /// Retroceso/X = cancelar), cruceta y stick izquierdo (por encima de 0,6).
+    pub fn ui_held(&self, a: UiAction) -> bool {
+        let k = |ks: &[Key]| self.any(ks);
+        let (lx, ly) = (self.pad.lx, self.pad.ly);
+        match a {
+            UiAction::Up => k(&[Key::Up, Key::W]) || self.pad.dpad[0] || ly > 0.6,
+            UiAction::Down => k(&[Key::Down, Key::S]) || self.pad.dpad[1] || ly < -0.6,
+            UiAction::Left => k(&[Key::Left, Key::A]) || self.pad.dpad[2] || lx < -0.6,
+            UiAction::Right => k(&[Key::Right, Key::D]) || self.pad.dpad[3] || lx > 0.6,
+            UiAction::Confirm => k(&[Key::Enter, Key::Space, Key::E]) || self.pad.confirm,
+            UiAction::Cancel => k(&[Key::Backspace, Key::X]) || self.pad.cancel,
         }
     }
 
@@ -211,6 +264,63 @@ impl Input {
         let (rx, ry) = deadzone(self.pad.rx, self.pad.ry, self.deadzone);
         let s = self.look_speed * dt;
         (curve(rx, self.look_expo) * s, -curve(ry, self.look_expo) * s)
+    }
+}
+
+const UI_ACTIONS: [UiAction; 6] = [UiAction::Up, UiAction::Down, UiAction::Left, UiAction::Right, UiAction::Confirm, UiAction::Cancel];
+
+/// Navegacion de interfaz: convierte el estado mantenido en pulsaciones discretas. Una accion salta al pulsarse y,
+/// si se mantiene, se repite tras `delay` segundos cada `rate` (solo las direcciones; confirmar/cancelar no repiten).
+#[derive(Clone, Debug)]
+pub struct UiNav {
+    pub delay: f32,
+    pub rate: f32,
+    /// Por accion: segundos hasta la proxima repeticion, o `None` si no esta mantenida.
+    timers: [Option<f32>; 6],
+}
+
+impl Default for UiNav {
+    fn default() -> Self {
+        UiNav { delay: 0.4, rate: 0.09, timers: [None; 6] }
+    }
+}
+
+impl UiNav {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Avanza `dt` segundos contra el estado actual de `input` y devuelve las acciones disparadas (en orden fijo).
+    pub fn update(&mut self, input: &Input, dt: f32) -> Vec<UiAction> {
+        let mut out = Vec::new();
+        for (i, &a) in UI_ACTIONS.iter().enumerate() {
+            if !input.ui_held(a) {
+                self.timers[i] = None;
+                continue;
+            }
+            let repeats = i < 4;
+            match self.timers[i] {
+                None => {
+                    out.push(a);
+                    self.timers[i] = Some(self.delay);
+                }
+                Some(t) if repeats => {
+                    let mut t = t - dt;
+                    while t <= 0.0 {
+                        out.push(a);
+                        t += self.rate.max(0.01);
+                    }
+                    self.timers[i] = Some(t);
+                }
+                Some(_) => {}
+            }
+        }
+        out
+    }
+
+    /// Olvida lo mantenido: la proxima pulsacion vuelve a disparar al instante.
+    pub fn reset(&mut self) {
+        self.timers = [None; 6];
     }
 }
 
@@ -262,5 +372,36 @@ mod tests {
         i.set_pad_sticks((0.05, 0.05), (0.05, 0.0));
         assert_eq!(i.axes(), Axes::default());
         assert_eq!(i.look_delta(1.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn ui_nav_pulsa_y_repite() {
+        let mut i = Input::new();
+        let mut n = UiNav::new();
+        assert!(n.update(&i, 0.016).is_empty());
+        i.set_key(Key::Down, true);
+        assert_eq!(n.update(&i, 0.016), vec![UiAction::Down]);
+        assert!(n.update(&i, 0.1).is_empty(), "antes del retardo no repite");
+        assert!(n.update(&i, 0.2).is_empty());
+        assert_eq!(n.update(&i, 0.15), vec![UiAction::Down], "tras el retardo repite");
+        i.set_key(Key::Down, false);
+        assert!(n.update(&i, 0.5).is_empty());
+        i.set_key(Key::Down, true);
+        assert_eq!(n.update(&i, 0.016), vec![UiAction::Down], "soltar y volver a pulsar vuelve a disparar");
+    }
+
+    #[test]
+    fn ui_confirmar_no_repite_y_mando_cruceta() {
+        let mut i = Input::new();
+        let mut n = UiNav::new();
+        i.set_key(Key::Enter, true);
+        assert_eq!(n.update(&i, 0.0), vec![UiAction::Confirm]);
+        assert!(n.update(&i, 2.0).is_empty());
+        i.set_key(Key::Enter, false);
+        i.set_pad_ui([true, false, false, false], false, true);
+        assert_eq!(n.update(&i, 0.0), vec![UiAction::Up, UiAction::Cancel]);
+        i.set_pad_ui([false; 4], false, false);
+        i.set_pad_sticks((0.0, -0.9), (0.0, 0.0));
+        assert_eq!(n.update(&i, 0.0), vec![UiAction::Down]);
     }
 }

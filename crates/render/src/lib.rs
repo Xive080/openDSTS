@@ -13,6 +13,7 @@ pub mod inspector;
 pub mod lights;
 pub mod map;
 pub mod overlay;
+pub mod ui;
 pub mod lighting;
 pub mod png;
 pub mod present;
@@ -34,6 +35,7 @@ pub use bloom::Post;
 pub use lighting::{Lighting, Stages};
 pub use lights::{FrameOpts, Light, LightType};
 pub use overlay::Overlay;
+pub use ui::{UiLayer, UiQuad};
 pub use skin::Mat3x4;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -138,9 +140,11 @@ pub struct Extras<'a> {
     pub tiles: bool,
     /// Superposición 2D (texto/rectángulos) que se dibuja tras el postproceso; `None` = nada.
     pub overlay: Option<&'a Overlay>,
+    /// Capa de interfaz (crate `ui`): se dibuja tras el postproceso y antes del overlay; `None` = nada.
+    pub ui: Option<&'a UiLayer<'a>>,
 }
 impl Extras<'_> {
-    pub const NONE: Extras<'static> = Extras { lights: &[], post: Post::OFF, tiles: true, overlay: None };
+    pub const NONE: Extras<'static> = Extras { lights: &[], post: Post::OFF, tiles: true, overlay: None, ui: None };
 }
 
 /// Una instancia de un modelo en la escena: transformación de modelo a mundo.
@@ -328,6 +332,7 @@ pub struct Renderer {
     /// Tiempo de GPU (ms) del último `render_scene_ex`, si hay soporte de marcas de tiempo.
     pub last_gpu_ms: std::cell::Cell<Option<f32>>,
     pub(crate) overlay: overlay::OverlayGpu,
+    pub(crate) ui: ui::UiGpu,
     /// Desglose (ms) del último fotograma medido: sombras, escena (prepasada+color), AO, postproceso.
     pub last_pass_ms: std::cell::Cell<[f32; 4]>,
     /// Tiempo de animación (s) para el viento y el agua; lo fija la aplicación antes de dibujar.
@@ -660,6 +665,7 @@ impl Renderer {
         });
         Ok(Self {
             overlay: overlay::OverlayGpu::new(&device, &queue, COLOR_FORMAT),
+            ui: ui::UiGpu::new(&device, COLOR_FORMAT),
             timer,
             last_gpu_ms: Default::default(),
             last_pass_ms: Default::default(),
@@ -1406,6 +1412,9 @@ impl Renderer {
             }
             let _keep = fx_tex;
             self.bloom.encode(d, &mut enc, cur_view.as_ref().unwrap_or(&rview), &self.black, &out, &ex.post, st.tonemap, None, (w, h));
+        }
+        if let Some(ui) = ex.ui {
+            self.ui.encode(d, &self.queue, &mut enc, &resolve.create_view(&Default::default()), ui, (w, h));
         }
         if let Some(ov) = ex.overlay {
             self.overlay.encode(d, &self.queue, &mut enc, &resolve.create_view(&Default::default()), ov, (w, h));

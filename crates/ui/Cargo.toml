@@ -1,0 +1,18 @@
+[package]
+name = "ui"
+edition.workspace = true
+version.workspace = true
+description = "Base de texto e interfaz del motor: fuentes vectoriales cargadas en ejecucion, maquetacion, primitivas y tema en texto"
+
+[dependencies]
+render = { path = "../render" }
+input = { path = "../input", default-features = false }
+state = { path = "../state" }
+events = { path = "../events" }
+# ab_glyph 0.2 (Apache-2.0): rasterizador de fuentes TrueType/OpenType en Rust puro; arrastra ttf-parser
+# (MIT/Apache-2.0), owned_ttf_parser y ab_glyph_rasterizer (Apache-2.0). Motivo: leer .ttf/.otf/.ttc de la
+# ruta que da el juego sin escribir un parser de glyf/CFF propio.
+ab_glyph = "0.2"
+
+[dev-dependencies]
+glam = "0.29"

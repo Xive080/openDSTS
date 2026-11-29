@@ -46,7 +46,7 @@ fn main() {
     let lights = opts.collect(&map.lights, 40.0, |x, z| map.ground(x, z));
     println!("{} luces, bloom {}", lights.len(), if opts.post.bloom { format!("{:.2}", opts.post.intensity) } else { "off".into() });
     r.anim_time.set(opt(&a, "--time").map_or(0.0, |s| s.parse().unwrap()));
-    let img = r.render_scene_ex(&map.render_instances(), &map.env, &map.camera(), w, h, &Extras { lights: &lights, post: opts.post, tiles: opts.tiles, overlay: None });
+    let img = r.render_scene_ex(&map.render_instances(), &map.env, &map.camera(), w, h, &Extras { lights: &lights, post: opts.post, tiles: opts.tiles, overlay: None, ui: None });
     std::fs::write(&out, encode_png(w, h, &img)).unwrap();
     println!("escrito {out}");
 }
