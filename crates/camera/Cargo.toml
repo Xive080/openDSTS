@@ -1,0 +1,10 @@
+[package]
+name = "camera"
+edition.workspace = true
+version.workspace = true
+description = "Sistema de camaras agnostico de juego: modos, transiciones, efectos, rutas de cinematica y estado guardable"
+
+[dependencies]
+render = { path = "../render" }
+state = { path = "../state" }
+glam = "0.29"

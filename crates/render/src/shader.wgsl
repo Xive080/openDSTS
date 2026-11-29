@@ -537,7 +537,12 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
         let foliage = (g.flags.z & Q_FOLIAGE) != 0u && (mat.params.x > 0.0 || mat.mr.w > 1.5);
         if (foliage) { ndl = clamp((dot(n, l) + 0.4) / 1.4, 0.0, 1.0); } // wrap lighting
         if ((fl & F_SHADOW) != 0u && ndl_g > -0.2) {
-            sun_vis = shadow_visibility(f.wpos, ng, ndl_g, 1.0 / f.clip.w, f.clip.xy);
+            var vdepth = 1.0 / f.clip.w;
+            if (g.qp.w > 0.5) { // ortografica: clip.w = 1, la profundidad de vista sale de la fila z de viewproj
+                let fwd = normalize(vec3<f32>(g.viewproj[0][2], g.viewproj[1][2], g.viewproj[2][2]));
+                vdepth = dot(f.wpos - g.eye.xyz, fwd);
+            }
+            sun_vis = shadow_visibility(f.wpos, ng, ndl_g, vdepth, f.clip.xy);
         }
         let sun_e = g.sun_color.rgb * g.light_dir.w;
         let h = normalize(l + v);

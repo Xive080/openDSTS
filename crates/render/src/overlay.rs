@@ -331,7 +331,7 @@ mod tests {
         use crate::{Camera, Env, Extras, Renderer};
         let Ok(r) = Renderer::new() else { return };
         let (w, h) = (192u32, 108u32);
-        let cam = Camera { eye: glam::Vec3::new(0.0, 1.0, 5.0), target: glam::Vec3::ZERO, near: 0.1, far: 100.0, fov_y: 1.0 };
+        let cam = Camera { eye: glam::Vec3::new(0.0, 1.0, 5.0), target: glam::Vec3::ZERO, near: 0.1, far: 100.0, fov_y: 1.0, projection: Default::default(), roll: 0.0 };
         let env = Env::default();
         let base = r.render_scene_ex(&[], &env, &cam, w, h, &Extras::NONE);
         let mut ov = Overlay::new();

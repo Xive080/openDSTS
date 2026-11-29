@@ -240,6 +240,18 @@ pub fn cascade_splits(near: f32, far: f32) -> [f32; CASCADES + 1] {
     s
 }
 
+/// Divisiones de cascada para camara ortografica: reparte el rango de profundidad que rodea al objetivo
+/// (`d` = distancia ojo-objetivo, `height` = alto visible), acotado por `near`/`far`.
+pub fn cascade_splits_ortho(near: f32, far: f32, d: f32, height: f32) -> [f32; CASCADES + 1] {
+    let lo = (d - height * 1.5).max(near).min(far * 0.99);
+    let hi = (d + height * 1.5).min(far).max(lo * 1.01);
+    let mut s = [lo; CASCADES + 1];
+    for i in 0..CASCADES {
+        s[i + 1] = lo + (hi - lo) * GAME_SPLITS[i] / GAME_SPLITS[CASCADES - 1];
+    }
+    s
+}
+
 /// Las 8 esquinas (mundo) del tramo `[d0, d1]` (distancia de vista) del frustum de una cámara.
 pub fn frustum_slice(eye: Vec3, target: Vec3, fov_y: f32, aspect: f32, d0: f32, d1: f32) -> [Vec3; 8] {
     let fwd = (target - eye).normalize();
@@ -250,6 +262,23 @@ pub fn frustum_slice(eye: Vec3, target: Vec3, fov_y: f32, aspect: f32, d0: f32, 
     let mut out = [Vec3::ZERO; 8];
     for (i, d) in [d0, d1].into_iter().enumerate() {
         let (hh, hw) = (th * d, th * d * aspect);
+        let c = eye + fwd * d;
+        for (j, (sx, sy)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].into_iter().enumerate() {
+            out[i * 4 + j] = c + right * (sx * hw) + up * (sy * hh);
+        }
+    }
+    out
+}
+
+/// Como `frustum_slice` para una cámara ortográfica de alto `height`: el tramo es una caja de sección constante.
+pub fn frustum_slice_ortho(eye: Vec3, target: Vec3, height: f32, aspect: f32, d0: f32, d1: f32) -> [Vec3; 8] {
+    let fwd = (target - eye).normalize();
+    let right = fwd.cross(Vec3::Y).normalize_or_zero();
+    let right = if right == Vec3::ZERO { Vec3::X } else { right };
+    let up = right.cross(fwd);
+    let (hh, hw) = (height * 0.5, height * 0.5 * aspect);
+    let mut out = [Vec3::ZERO; 8];
+    for (i, d) in [d0, d1].into_iter().enumerate() {
         let c = eye + fwd * d;
         for (j, (sx, sy)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].into_iter().enumerate() {
             out[i * 4 + j] = c + right * (sx * hw) + up * (sy * hh);
@@ -383,6 +412,13 @@ mod tests {
         // un caster 30 m hacia el sol queda dentro del rango de profundidad
         let p = m.project_point3(c + Vec3::new(-0.34, 0.77, 0.55).normalize() * 30.0);
         assert!((0.0..=1.0).contains(&p.z));
+    }
+
+    #[test]
+    fn frustum_ortho_seccion_constante() {
+        let pts = frustum_slice_ortho(Vec3::ZERO, -Vec3::Z, 4.0, 2.0, 1.0, 10.0);
+        for p in &pts[..4] { assert!((p.z + 1.0).abs() < 1e-5 && p.x.abs() <= 4.0 + 1e-5 && p.y.abs() <= 2.0 + 1e-5); }
+        assert!((pts[0].x + 4.0).abs() < 1e-5 && (pts[7].y - 2.0).abs() < 1e-5 && (pts[4].x + 4.0).abs() < 1e-5);
     }
 
     #[test]

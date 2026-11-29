@@ -117,6 +117,7 @@ version = "0.1.0"
 dependencies = [
  "anim",
  "audio",
+ "camera",
  "collide",
  "events",
  "geom",
@@ -316,6 +317,15 @@ dependencies = [
  "rustix 0.38.44",
  "wayland-backend",
  "wayland-client",
+]
+
+[[package]]
+name = "camera"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "render",
+ "state",
 ]
 
 [[package]]
@@ -2419,6 +2429,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "viewer"
 version = "0.1.0"
 dependencies = [
+ "camera",
  "collide",
  "events",
  "glam",

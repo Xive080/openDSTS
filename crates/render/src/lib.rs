@@ -201,7 +201,17 @@ struct Extra {
     mr: [f32; 4],
 }
 
-/// Cámara orbital.
+/// Tipo de proyección de la cámara.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Projection {
+    /// Perspectiva con `Camera::fov_y` (comportamiento histórico y valor por defecto).
+    #[default]
+    Perspective,
+    /// Ortográfica: `height` es el alto visible del volumen en metros; el ancho sale del aspecto. `fov_y` se ignora.
+    Orthographic { height: f32 },
+}
+
+/// Cámara (ojo + objetivo, Y arriba). Con `projection = Perspective` usa `fov_y`; con `Orthographic{height}` lo ignora.
 #[derive(Debug, Clone, Copy)]
 pub struct Camera {
     pub eye: Vec3,
@@ -209,6 +219,9 @@ pub struct Camera {
     pub near: f32,
     pub far: f32,
     pub fov_y: f32,
+    pub projection: Projection,
+    /// Alabeo (rad) alrededor del eje de mirada; 0 = Y arriba. Positivo gira la imagen en sentido antihorario visto desde la cámara.
+    pub roll: f32,
 }
 
 impl Camera {
@@ -219,10 +232,41 @@ impl Camera {
         let fov_y = 40f32.to_radians();
         let dist = r / (fov_y * 0.5).sin() * 1.02;
         let dir = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
-        Camera { eye: c + dir * dist, target: c, near: (dist - r * 1.5).max(dist * 0.01), far: dist + r * 2.0, fov_y }
+        Camera { eye: c + dir * dist, target: c, near: (dist - r * 1.5).max(dist * 0.01), far: dist + r * 2.0, fov_y, projection: Projection::Perspective, roll: 0.0 }
+    }
+    /// Matriz de proyección (columna-mayor, profundidad 0..1) según `projection`.
+    pub fn proj(&self, aspect: f32) -> Mat4 {
+        match self.projection {
+            Projection::Perspective => Mat4::perspective_rh(self.fov_y, aspect, self.near, self.far),
+            Projection::Orthographic { height } => {
+                let (hh, hw) = (height * 0.5, height * 0.5 * aspect);
+                Mat4::orthographic_rh(-hw, hw, -hh, hh, self.near, self.far)
+            }
+        }
+    }
+    /// Matriz de vista (mira de `eye` a `target`, con `roll`).
+    pub fn view(&self) -> Mat4 {
+        let up = if self.roll == 0.0 {
+            Vec3::Y
+        } else {
+            let f = (self.target - self.eye).normalize_or_zero();
+            if f == Vec3::ZERO { Vec3::Y } else { glam::Quat::from_axis_angle(f, self.roll) * Vec3::Y }
+        };
+        Mat4::look_at_rh(self.eye, self.target, up)
     }
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        Mat4::perspective_rh(self.fov_y, aspect, self.near, self.far) * Mat4::look_at_rh(self.eye, self.target, Vec3::Y)
+        self.proj(aspect) * self.view()
+    }
+    /// `true` si la proyección es ortográfica.
+    pub fn is_ortho(&self) -> bool {
+        matches!(self.projection, Projection::Orthographic { .. })
+    }
+    /// Campo de visión vertical equivalente a la distancia ojo-objetivo (en ortográfica, el ángulo que abarca `height` a esa distancia).
+    pub fn equivalent_fov_y(&self) -> f32 {
+        match self.projection {
+            Projection::Perspective => self.fov_y,
+            Projection::Orthographic { height } => 2.0 * (height * 0.5 / self.eye.distance(self.target).max(1e-3)).atan(),
+        }
     }
 }
 
@@ -1012,12 +1056,20 @@ impl Renderer {
         // --- cascadas del sol: ajustadas al frustum de la cámara y a los casters de la escena
         let caster = scene_caster_bounds(insts);
         let shadows = st.shadows && st.light && caster.is_some();
-        let splits = lighting::cascade_splits(cam.near, cam.far);
+        // En ortografica la escena esta a ~|eye-target| del ojo: las divisiones se centran ahi, no cerca del ojo.
+        let ortho_d = if cam.is_ortho() { cam.eye.distance(cam.target).max(1e-3) } else { 0.0 };
+        let splits = match cam.projection {
+            Projection::Perspective => lighting::cascade_splits(cam.near, cam.far),
+            Projection::Orthographic { height } => lighting::cascade_splits_ortho(cam.near, cam.far, ortho_d, height),
+        };
         let mut casc_vp = [Mat4::IDENTITY; lighting::CASCADES];
         let mut casc_texel = [0.0f32; 4];
         if let (true, Some((lo, hi))) = (shadows, caster) {
             for c in 0..lighting::CASCADES {
-                let pts = lighting::frustum_slice(cam.eye, cam.target, cam.fov_y, aspect, splits[c], splits[c + 1]);
+                let pts = match cam.projection {
+                    Projection::Perspective => lighting::frustum_slice(cam.eye, cam.target, cam.fov_y, aspect, splits[c], splits[c + 1]),
+                    Projection::Orthographic { height } => lighting::frustum_slice_ortho(cam.eye, cam.target, height, aspect, splits[c], splits[c + 1]),
+                };
                 let (ctr, r) = lighting::bounding_sphere(&pts);
                 let r = r.max(0.25);
                 let back = lighting::back_extent(ctr, to_sun, lo, hi, r) + r * 0.5;
@@ -1068,8 +1120,8 @@ impl Renderer {
             sky: [env.sky[0], env.sky[1], env.sky[2], 0.0],
             ground: [env.ground[0], env.ground[1], env.ground[2], 0.0],
             eye: [cam.eye.x, cam.eye.y, cam.eye.z, 0.0],
-            fog: [horizon[0], horizon[1], horizon[2], if fog_on { lt.height_density } else { 0.0 }],
-            fogp: [env.fog_start, env.fog_end, lt.height_falloff, lt.height_base],
+            fog: [horizon[0], horizon[1], horizon[2], if fog_on { lt.height_density / (1.0 + ortho_d * 0.1) } else { 0.0 }],
+            fogp: [env.fog_start + ortho_d, env.fog_end + ortho_d, lt.height_falloff, lt.height_base],
             sun_color: [lt.sun_color[0], lt.sun_color[1], lt.sun_color[2], lt.exposure],
             fill_dir: [lt.fill_dir[0], lt.fill_dir[1], lt.fill_dir[2], lt.ibl_strength],
             fill_color: [lt.fill_color[0], lt.fill_color[1], lt.fill_color[2], 0.0],
@@ -1080,7 +1132,7 @@ impl Renderer {
             flags: [Stages { shadows, ..st }.bits(), hdr as u32, quality, 0],
             light_info,
             sh: sky_sh,
-            qp: [lighting::SOFT_SHADOW_TEXELS, lighting::SKY_GAIN, self.anim_time.get(), 0.0],
+            qp: [lighting::SOFT_SHADOW_TEXELS, lighting::SKY_GAIN, self.anim_time.get(), if ortho_d > 0.0 { 1.0 } else { 0.0 }],
         };
         // Una paleta por instancia: todas las entradas = matriz de modelo (3x4 fila-mayor).
         // Un único buffer para todas las paletas (subida única por fotograma); cada instancia enlaza su tramo (12288 B, múltiplo de 256).
@@ -1323,7 +1375,7 @@ impl Renderer {
             if let Some(t) = timer {
                 enc.write_timestamp(&t.qs, 5);
             }
-            ao_tex = Some(self.ao.encode(d, &mut enc, &depth, &self.black, vp, cam.eye, cam.fov_y, (w, h), 1.0, quality & lighting::Q_GTAO != 0, to_sun, quality & lighting::Q_CONTACT != 0));
+            ao_tex = Some(self.ao.encode(d, &mut enc, &depth, &self.black, vp, cam.eye, cam.equivalent_fov_y(), (w, h), 1.0, quality & lighting::Q_GTAO != 0, to_sun, quality & lighting::Q_CONTACT != 0));
             if let Some(t) = timer {
                 enc.write_timestamp(&t.qs, 4);
             }

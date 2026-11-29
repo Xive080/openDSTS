@@ -108,7 +108,7 @@ fn main() {
     let c = sc.camera;
     let (yaw, pitch) = (c.yaw.to_radians(), c.pitch.to_radians());
     let dir = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
-    let cam = Camera { eye: c.target + dir * c.dist, target: c.target, near: (c.dist * 0.02).max(0.1), far: c.dist * 6.0, fov_y: c.fov.to_radians() };
+    let cam = Camera { eye: c.target + dir * c.dist, target: c.target, near: (c.dist * 0.02).max(0.1), far: c.dist * 6.0, fov_y: c.fov.to_radians(), projection: Default::default(), roll: 0.0 };
     println!("{} instancias, {} modelos", insts.len(), models.len());
     let img = r.render_scene(&insts, &sc.env, &cam, w, h);
     std::fs::write(&out, encode_png(w, h, &img)).unwrap();
