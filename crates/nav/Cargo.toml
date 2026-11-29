@@ -1,0 +1,23 @@
+[package]
+name = "nav"
+edition.workspace = true
+version.workspace = true
+description = "Navegacion agnostica de juego: rejilla navegable, A*, suavizado de ruta, evitacion entre agentes, agente determinista y formato `navmesh 1`"
+
+[features]
+# `world`: bake desde mapas .dmap (lee el crate world). `collide`: adaptador de collide::TriMesh. El nucleo no depende de nada.
+default = ["world"]
+world = ["dep:world"]
+collide = ["world", "dep:collide"]
+
+[dependencies]
+world = { path = "../world", optional = true }
+collide = { path = "../collide", optional = true }
+
+[dev-dependencies]
+render = { path = "../render" }
+glam = "0.29"
+
+[[example]]
+name = "ruta"
+required-features = ["world"]
