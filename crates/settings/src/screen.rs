@@ -7,6 +7,7 @@
 //! vean igual con la fuente bitmap de reserva.
 
 use crate::Settings;
+use i18n::Translate;
 use input::{Capture, CaptureState, Device, Input, Source, UiAction};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -15,6 +16,52 @@ use ui::{GameCtx, Menu, MenuItem, Rect, Screen, Transition, Ui};
 
 /// Opciones compartidas entre el juego y las pantallas.
 pub type SharedSettings = Rc<RefCell<Settings>>;
+
+/// Traductor compartido de las pantallas (claves `engine.*`; ver el crate `i18n`).
+pub type Tr = Rc<dyn Translate>;
+
+/// Traductor por defecto: el catalogo del motor en su idioma por defecto.
+pub fn default_tr() -> Tr {
+    Rc::new(i18n::Catalog::new())
+}
+
+fn tx(tr: &Tr, key: &str, args: &[(&str, &str)]) -> String {
+    tr.text(key, args)
+}
+
+/// Texto de `key` si existe; si no, `fallback` (etiquetas propias del juego).
+fn tx_or(tr: &Tr, key: &str, fallback: &str) -> String {
+    if tr.has(key) { tr.text(key, &[]) } else { fallback.to_string() }
+}
+
+/// Etiqueta de una opcion del esquema.
+pub fn opt_label(tr: &Tr, d: &crate::OptionDef) -> String {
+    let k = format!("engine.opt.{}", d.key);
+    if tr.has(&k) {
+        return tr.text(&k, &[]);
+    }
+    if let Some(bus) = d.key.strip_prefix("audio.") {
+        let bk = format!("engine.bus.{bus}");
+        let name = if tr.has(&bk) { tr.text(&bk, &[]) } else { bus.to_string() };
+        if tr.has("engine.opt.audio.bus") {
+            return tr.text("engine.opt.audio.bus", &[("bus", &name)]);
+        }
+    }
+    d.label.clone()
+}
+
+/// Lectura de un valor para la interfaz, traducida.
+pub fn opt_value(tr: &Tr, d: &crate::OptionDef, v: &crate::Value) -> String {
+    match v {
+        crate::Value::Bool(b) => tr.text(if *b { "engine.yes" } else { "engine.no" }, &[]),
+        crate::Value::Text(s) if matches!(d.kind, crate::Kind::Choice(_)) => {
+            let k = format!("engine.choice.{}.{}", d.key, s);
+            let lk = format!("engine.lang.{s}");
+            if tr.has(&k) { tr.text(&k, &[]) } else if d.key == "game.language" && tr.has(&lk) { tr.text(&lk, &[]) } else { s.clone() }
+        }
+        _ => d.display(v),
+    }
+}
 
 /// Puente de lo pulsado ahora entre el bucle del juego y la captura (las pantallas solo reciben `UiAction`).
 #[derive(Clone, Default)]
@@ -155,6 +202,7 @@ pub struct OptionsScreen {
     settings: SharedSettings,
     path: Option<PathBuf>,
     feed: CaptureFeed,
+    tr: Tr,
     entries: Vec<Entry>,
     menu: Menu,
     initial: String,
@@ -165,6 +213,10 @@ pub struct OptionsScreen {
 impl OptionsScreen {
     /// `path`: donde guardar al salir (si cambio algo). `feed`: se pasa a la pantalla de controles.
     pub fn new(settings: SharedSettings, path: Option<PathBuf>, feed: CaptureFeed) -> OptionsScreen {
+        Self::with_tr(settings, path, feed, default_tr())
+    }
+    /// Como `new`, con el traductor del juego (sus claves `engine.*` mandan sobre las del motor).
+    pub fn with_tr(settings: SharedSettings, path: Option<PathBuf>, feed: CaptureFeed, tr: Tr) -> OptionsScreen {
         let mut entries = Vec::new();
         {
             let st = settings.borrow();
@@ -179,18 +231,37 @@ impl OptionsScreen {
                 entries.extend(st.schema().defs().iter().filter(|d| d.group == g).map(|d| Entry::Opt(d.key.clone())));
             }
         }
-        entries.push(Entry::Header("General".into()));
+        entries.push(Entry::Header("\u{0}general".into()));
         entries.push(Entry::Controls);
         entries.push(Entry::Reset);
         let items = entries.iter().map(|e| MenuItem { label: String::new(), enabled: !matches!(e, Entry::Header(_)) }).collect();
         let mut menu = Menu::new(Vec::<String>::new(), 12);
         menu.set_items(items);
         let initial = settings.borrow().to_text();
-        OptionsScreen { settings, path, feed, entries, menu, initial, save_failed: false, message: String::new() }
+        OptionsScreen { settings, path, feed, tr, entries, menu, initial, save_failed: false, message: String::new() }
     }
 
     pub fn menu(&self) -> &Menu {
         &self.menu
+    }
+
+    /// Todos los textos visibles de la pantalla (titulo, pie, filas con su valor), para pruebas y accesibilidad.
+    pub fn texts(&self) -> Vec<String> {
+        let mut v = vec![tx(&self.tr, "engine.options.title", &[]), tx(&self.tr, "engine.options.hint", &[])];
+        for r in self.rows() {
+            v.push(r.label);
+            if !r.value.is_empty() {
+                v.push(r.value);
+            }
+        }
+        v
+    }
+
+    fn group_label(&self, g: &str) -> String {
+        if g == "\u{0}general" {
+            return tx(&self.tr, "engine.options.group.general", &[]);
+        }
+        tx_or(&self.tr, &format!("engine.group.{}", g.to_lowercase()), g)
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -198,14 +269,14 @@ impl OptionsScreen {
         self.entries
             .iter()
             .map(|e| match e {
-                Entry::Header(h) => Row { label: h.clone(), value: String::new(), frac: None, header: true, adjust: false },
+                Entry::Header(h) => Row { label: self.group_label(h), value: String::new(), frac: None, header: true, adjust: false },
                 Entry::Opt(k) => {
                     let d = st.schema().get(k).expect("clave del esquema");
                     let v = st.get(k).cloned().unwrap_or_else(|| d.default.clone());
-                    Row { label: d.label.clone(), value: d.display(&v), frac: d.fraction(&v), header: false, adjust: true }
+                    Row { label: opt_label(&self.tr, d), value: opt_value(&self.tr, d, &v), frac: d.fraction(&v), header: false, adjust: true }
                 }
-                Entry::Controls => Row { label: "Controles".into(), value: String::new(), frac: None, header: false, adjust: false },
-                Entry::Reset => Row { label: "Restaurar valores por defecto".into(), value: String::new(), frac: None, header: false, adjust: false },
+                Entry::Controls => Row { label: tx(&self.tr, "engine.options.controls", &[]), value: String::new(), frac: None, header: false, adjust: false },
+                Entry::Reset => Row { label: tx(&self.tr, "engine.options.reset", &[]), value: String::new(), frac: None, header: false, adjust: false },
             })
             .collect()
     }
@@ -236,10 +307,10 @@ impl Screen for OptionsScreen {
                             st.adjust(&k, 1);
                         }
                     }
-                    Some(Entry::Controls) => return Transition::Push(Box::new(ControlsScreen::new(self.settings.clone(), self.path.clone(), self.feed.clone()))),
+                    Some(Entry::Controls) => return Transition::Push(Box::new(ControlsScreen::with_tr(self.settings.clone(), self.path.clone(), self.feed.clone(), self.tr.clone()))),
                     Some(Entry::Reset) => {
                         self.settings.borrow_mut().reset_all();
-                        self.message = "Opciones restauradas".into();
+                        self.message = tx(&self.tr, "engine.options.reset_done", &[]);
                     }
                     _ => {}
                 },
@@ -251,7 +322,7 @@ impl Screen for OptionsScreen {
                     }
                     Err(e) => {
                         self.save_failed = true;
-                        self.message = format!("No se pudo guardar: {e}. Cancelar otra vez para salir sin guardar");
+                        self.message = tx(&self.tr, "engine.options.save_failed", &[("err", &e)]);
                     }
                 },
             }
@@ -261,11 +332,11 @@ impl Screen for OptionsScreen {
     fn draw(&mut self, ui: &mut Ui, _ctx: &GameCtx) {
         let r = ui.screen_rect();
         ui.fill_rect(r, [0.0, 0.0, 0.0, 0.7]);
-        let top = title_bar(ui, "Opciones");
+        let top = title_bar(ui, &tx(&self.tr, "engine.options.title", &[]));
         let rows = self.rows();
         let rect = list_rect(ui, top, &self.menu);
         draw_rows(ui, rect, &rows, &self.menu);
-        footer(ui, "Izq/Der: cambiar    Confirmar: elegir    Cancelar: volver", &self.message, rect.y + rect.h + 20.0);
+        footer(ui, &tx(&self.tr, "engine.options.hint", &[]), &self.message, rect.y + rect.h + 20.0);
     }
     fn is_overlay(&self) -> bool {
         true
@@ -287,6 +358,7 @@ pub struct ControlsScreen {
     settings: SharedSettings,
     path: Option<PathBuf>,
     feed: CaptureFeed,
+    tr: Tr,
     device: Device,
     menu: Menu,
     mode: Mode,
@@ -297,11 +369,14 @@ pub struct ControlsScreen {
 
 impl ControlsScreen {
     pub fn new(settings: SharedSettings, path: Option<PathBuf>, feed: CaptureFeed) -> ControlsScreen {
+        Self::with_tr(settings, path, feed, default_tr())
+    }
+    pub fn with_tr(settings: SharedSettings, path: Option<PathBuf>, feed: CaptureFeed, tr: Tr) -> ControlsScreen {
         let n = settings.borrow().keymap().defs().len() + 2;
         let mut menu = Menu::new((0..n).map(|_| String::new()), 12);
         menu.wrap = true;
         let initial = settings.borrow().to_text();
-        ControlsScreen { settings, path, feed, device: Device::Keyboard, menu, mode: Mode::Browse, initial, save_failed: false, message: String::new() }
+        ControlsScreen { settings, path, feed, tr, device: Device::Keyboard, menu, mode: Mode::Browse, initial, save_failed: false, message: String::new() }
     }
 
     pub fn device(&self) -> Device {
@@ -317,6 +392,18 @@ impl ControlsScreen {
         &self.menu
     }
 
+    /// Todos los textos visibles de la pantalla en su estado actual.
+    pub fn texts(&self) -> Vec<String> {
+        let mut v = vec![tx(&self.tr, "engine.controls.title", &[]), tx(&self.tr, "engine.controls.hint_browse", &[])];
+        for r in self.rows() {
+            v.push(r.label);
+            if !r.value.is_empty() {
+                v.push(r.value);
+            }
+        }
+        v
+    }
+
     fn action_at(&self, i: usize) -> Option<String> {
         let st = self.settings.borrow();
         i.checked_sub(1).and_then(|k| st.keymap().defs().get(k)).map(|d| d.id.clone())
@@ -326,7 +413,8 @@ impl ControlsScreen {
         self.message.clear();
     }
     fn label_of(&self, id: &str) -> String {
-        self.settings.borrow().keymap().defs().iter().find(|d| d.id == id).map(|d| d.label.clone()).unwrap_or_else(|| id.to_string())
+        let fallback = self.settings.borrow().keymap().defs().iter().find(|d| d.id == id).map(|d| d.label.clone()).unwrap_or_else(|| id.to_string());
+        tx_or(&self.tr, &format!("engine.action.{id}"), &fallback)
     }
     fn begin(&mut self, id: String, add: bool) {
         self.message.clear();
@@ -338,30 +426,31 @@ impl ControlsScreen {
         let r = if add { st.keymap_mut().bind_replace(dev, id, src) } else { st.keymap_mut().rebind(dev, id, src) };
         drop(st);
         self.message = match r {
-            Ok(quitadas) if quitadas.is_empty() => format!("{} asignada a {}", src.label(), self.label_of(id)),
-            Ok(quitadas) => format!("{} reasignada desde {}", src.label(), quitadas.iter().map(|q| self.label_of(q)).collect::<Vec<_>>().join(", ")),
-            Err(e) => format!("No se pudo asignar: {e}. Usa Confirmar para sustituir"),
+            Ok(quitadas) if quitadas.is_empty() => tx(&self.tr, "engine.controls.assigned", &[("src", &src.label()), ("action", &self.label_of(id))]),
+            Ok(quitadas) => tx(&self.tr, "engine.controls.reassigned", &[("src", &src.label()), ("from", &quitadas.iter().map(|q| self.label_of(q)).collect::<Vec<_>>().join(", "))]),
+            Err(e) => tx(&self.tr, "engine.controls.assign_failed", &[("err", &e.to_string())]),
         };
     }
 
     fn rows(&self) -> Vec<Row> {
         let st = self.settings.borrow();
-        let mut rows = vec![Row { label: "Perfil".into(), value: if self.device == Device::Keyboard { "Teclado".into() } else { "Mando".into() }, frac: None, header: false, adjust: true }];
+        let tr = &self.tr;
+        let mut rows = vec![Row { label: tx(tr, "engine.controls.profile", &[]), value: tx(tr, if self.device == Device::Keyboard { "engine.controls.keyboard" } else { "engine.controls.gamepad" }, &[]), frac: None, header: false, adjust: true }];
         for (k, d) in st.keymap().defs().iter().enumerate() {
             let capturing_here = matches!(self.mode, Mode::Capture { .. }) && self.menu.cursor() == k + 1;
             let value = if capturing_here {
-                if self.device == Device::Keyboard { "Pulsa una tecla...".to_string() } else { "Pulsa un boton...".to_string() }
+                tx(tr, if self.device == Device::Keyboard { "engine.controls.press_key" } else { "engine.controls.press_button" }, &[])
             } else {
                 let s = st.keymap().sources(self.device, &d.id);
                 if s.is_empty() {
-                    "(sin asignar)".to_string()
+                    tx(tr, "engine.controls.unassigned", &[])
                 } else {
                     s.iter().map(|x| x.label()).collect::<Vec<_>>().join(" / ")
                 }
             };
-            rows.push(Row { label: d.label.clone(), value, frac: None, header: false, adjust: !capturing_here });
+            rows.push(Row { label: self.label_of(&d.id), value, frac: None, header: false, adjust: !capturing_here });
         }
-        rows.push(Row { label: "Restaurar este perfil".into(), value: String::new(), frac: None, header: false, adjust: false });
+        rows.push(Row { label: tx(tr, "engine.controls.reset_profile", &[]), value: String::new(), frac: None, header: false, adjust: false });
         rows
     }
 }
@@ -377,7 +466,7 @@ impl Screen for ControlsScreen {
                 let state = cap.update(&held, self.settings.borrow().keymap());
                 match state {
                     CaptureState::Waiting => self.mode = Mode::Capture { cap, add },
-                    CaptureState::Cancelled => self.message = "Cancelado".into(),
+                    CaptureState::Cancelled => self.message = tx(&self.tr, "engine.controls.cancelled", &[]),
                     CaptureState::Captured { source, conflicts } => {
                         if conflicts.is_empty() {
                             self.apply(&cap.action, source, add);
@@ -396,7 +485,7 @@ impl Screen for ControlsScreen {
                             return Transition::None;
                         }
                         UiAction::Cancel => {
-                            self.message = "Se mantiene la asignacion anterior".into();
+                            self.message = tx(&self.tr, "engine.controls.kept", &[]);
                             return Transition::None;
                         }
                         _ => {}
@@ -421,7 +510,7 @@ impl Screen for ControlsScreen {
                     } else if let Some(id) = self.action_at(i) {
                         if a == UiAction::Left {
                             self.settings.borrow_mut().keymap_mut().reset(self.device, &id);
-                            self.message = format!("{} restaurada", self.label_of(&id));
+                            self.message = tx(&self.tr, "engine.controls.action_reset", &[("action", &self.label_of(&id))]);
                         } else {
                             self.begin(id, true);
                             return Transition::None;
@@ -433,7 +522,7 @@ impl Screen for ControlsScreen {
                         self.toggle_device();
                     } else if i == last {
                         self.settings.borrow_mut().keymap_mut().reset_all(self.device);
-                        self.message = "Perfil restaurado".into();
+                        self.message = tx(&self.tr, "engine.controls.profile_reset", &[]);
                     } else if let Some(id) = self.action_at(i) {
                         self.begin(id, false);
                         return Transition::None;
@@ -444,7 +533,7 @@ impl Screen for ControlsScreen {
                     Err(_) if self.save_failed => return Transition::Pop,
                     Err(e) => {
                         self.save_failed = true;
-                        self.message = format!("No se pudo guardar: {e}. Cancelar otra vez para salir sin guardar");
+                        self.message = tx(&self.tr, "engine.options.save_failed", &[("err", &e)]);
                     }
                 },
             }
@@ -454,16 +543,16 @@ impl Screen for ControlsScreen {
     fn draw(&mut self, ui: &mut Ui, _ctx: &GameCtx) {
         let r = ui.screen_rect();
         ui.fill_rect(r, [0.0, 0.0, 0.0, 0.78]);
-        let top = title_bar(ui, "Controles");
+        let top = title_bar(ui, &tx(&self.tr, "engine.controls.title", &[]));
         let rows = self.rows();
         let rect = list_rect(ui, top, &self.menu);
         draw_rows(ui, rect, &rows, &self.menu);
         let (hint, msg) = match &self.mode {
-            Mode::Browse => ("Confirmar: cambiar    Der: anadir    Izq: restaurar    Cancelar: volver".to_string(), self.message.clone()),
-            Mode::Capture { .. } => ("Pulsa la nueva asignacion    Esc / Start: cancelar".to_string(), String::new()),
+            Mode::Browse => (tx(&self.tr, "engine.controls.hint_browse", &[]), self.message.clone()),
+            Mode::Capture { .. } => (tx(&self.tr, "engine.controls.hint_capture", &[]), String::new()),
             Mode::Conflict { source, conflicts, .. } => {
                 let usada = conflicts.iter().map(|c| self.label_of(c)).collect::<Vec<_>>().join(", ");
-                ("Confirmar: reasignar    Cancelar: mantener".to_string(), format!("{} ya se usa en: {usada}", source.label()))
+                (tx(&self.tr, "engine.controls.hint_conflict", &[]), tx(&self.tr, "engine.controls.conflict", &[("src", &source.label()), ("used", &usada)]))
             }
         };
         footer(ui, &hint, &msg, rect.y + rect.h + 20.0);

@@ -2087,6 +2087,7 @@ name = "settings"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "i18n",
  "input",
  "render",
  "state",

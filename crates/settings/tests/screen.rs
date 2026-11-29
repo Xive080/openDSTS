@@ -305,3 +305,98 @@ fn captura_headless_de_opciones_y_controles() {
     let img = render(&u, w, h).unwrap();
     std::fs::write(dir.join("settings_controles.png"), render::png::encode_png(w, h, &img)).unwrap();
 }
+
+// ---- textos por clave (i18n) ----
+
+fn tr_of(lang: &str) -> settings::screen::Tr {
+    let i = i18n::I18n::new();
+    i.set_language(lang).unwrap();
+    Rc::new(i)
+}
+fn full_texts(lang: &str) -> (Vec<String>, Vec<String>) {
+    let s = shared();
+    let tr = tr_of(lang);
+    let o = OptionsScreen::with_tr(s.clone(), None, CaptureFeed::new(), tr.clone());
+    let c = ControlsScreen::with_tr(s, None, CaptureFeed::new(), tr);
+    (o.texts(), c.texts())
+}
+
+#[test]
+fn ninguna_etiqueta_queda_sin_clave() {
+    use i18n::Translate;
+    let cat = i18n::Catalog::new();
+    let s = shared();
+    let st = s.borrow();
+    for d in st.schema().defs() {
+        let k = format!("engine.opt.{}", d.key);
+        assert!(cat.has(&k) || d.key.starts_with("audio."), "falta {k}");
+        assert!(cat.has(&format!("engine.group.{}", d.group.to_lowercase())), "falta grupo {}", d.group);
+        if let (settings::Kind::Choice(c), true) = (&d.kind, d.key != "video.resolution" && d.key != "game.language") {
+            for v in c {
+                assert!(cat.has(&format!("engine.choice.{}.{v}", d.key)), "falta valor {v} de {}", d.key);
+            }
+        }
+    }
+    for a in st.keymap().defs() {
+        assert!(cat.has(&format!("engine.action.{}", a.id)), "falta accion {}", a.id);
+    }
+    // ningun texto de las pantallas queda como [clave] ni con la etiqueta fija del esquema
+    for lang in ["es", "en"] {
+        let (o, c) = full_texts(lang);
+        for t in o.iter().chain(c.iter()) {
+            assert!(!t.starts_with('['), "{lang}: clave sin texto {t}");
+        }
+    }
+    let (en, enc) = full_texts("en");
+    for fijo in ["Volumen master", "Volumen music", "Volumen effects", "Volumen voices", "Volumen ambient", "Opciones", "Controles", "Resolucion", "Calidad grafica", "Si", "Idioma"] {
+        assert!(!en.iter().chain(enc.iter()).any(|t| t == fijo), "en: queda '{fijo}'");
+    }
+    assert!(en.iter().any(|t| t == "Master volume") && en.iter().any(|t| t == "Controls") && en.iter().any(|t| t == "High"));
+}
+
+#[test]
+fn cambiar_idioma_cambia_la_pantalla() {
+    let i = i18n::I18n::new();
+    let tr: settings::screen::Tr = Rc::new(i.clone());
+    let s = shared();
+    let o = OptionsScreen::with_tr(s, None, CaptureFeed::new(), tr);
+    assert_eq!(i.active(), "es");
+    let es = o.texts();
+    assert!(es.iter().any(|t| t == "Opciones") && es.iter().any(|t| t == "Volumen general"));
+    i.set_language("en").unwrap();
+    let en = o.texts();
+    assert!(en.iter().any(|t| t == "Options") && en.iter().any(|t| t == "Master volume"));
+    assert_ne!(es, en);
+}
+
+#[test]
+fn el_juego_sobrescribe_claves_y_no_pierde_el_respaldo() {
+    let i = i18n::I18n::new();
+    i.insert_str("strings 1\n@lang es\nengine.options.title = Ajustes\nengine.opt.audio.master = Todo el sonido\n").unwrap();
+    let tr: settings::screen::Tr = Rc::new(i);
+    let o = OptionsScreen::with_tr(shared(), None, CaptureFeed::new(), tr);
+    let t = o.texts();
+    assert!(t.iter().any(|x| x == "Ajustes") && t.iter().any(|x| x == "Todo el sonido"));
+    assert!(t.iter().any(|x| x == "Controles"), "lo que el juego no define viene del motor");
+}
+
+#[test]
+fn opciones_propias_del_juego_conservan_su_etiqueta() {
+    let mut sc = Schema::standard(&["master"], &[], &["es"]);
+    sc.add(OptionDef::boolean("game.mi_opcion", "Mi opcion", "game", false)).unwrap();
+    let s: SharedSettings = Rc::new(RefCell::new(Settings::new(sc, ActionMap::standard())));
+    let o = OptionsScreen::with_tr(s, None, CaptureFeed::new(), tr_of("en"));
+    assert!(o.texts().iter().any(|t| t == "Mi opcion"));
+}
+
+#[test]
+fn captura_de_las_opciones_en_es_y_en() {
+    // dibujo con la fuente bitmap: no debe paniquear en ningun idioma y debe emitir geometria
+    for lang in ["es", "en"] {
+        let mut u = bitmap_ui();
+        let mut o = OptionsScreen::with_tr(shared(), None, CaptureFeed::new(), tr_of(lang));
+        let (mut st, mut inv) = (Store::new(), Inventory::new());
+        let ctx = GameCtx::new(&mut st, &mut inv);
+        o.draw(&mut u, &ctx);
+    }
+}

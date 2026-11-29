@@ -1,0 +1,63 @@
+strings 1
+@lang es
+@name Espanol
+# Catalogo por defecto del motor (prefijo engine.). Sin acentos: se ven igual con la fuente bitmap de reserva.
+# Un juego lo sobrescribe definiendo la misma clave en su propia tabla.
+engine.lang.es = Espanol
+engine.lang.en = English
+engine.yes = Si
+engine.no = No
+engine.options.title = Opciones
+engine.options.hint = Izq/Der: cambiar    Confirmar: elegir    Cancelar: volver
+engine.options.controls = Controles
+engine.options.reset = Restaurar valores por defecto
+engine.options.reset_done = Opciones restauradas
+engine.options.group.general = General
+engine.options.save_failed = No se pudo guardar: {err}. Cancelar otra vez para salir sin guardar
+engine.group.audio = Audio
+engine.group.video = Video
+engine.group.game = Juego
+engine.opt.audio.bus = Volumen {bus}
+engine.opt.audio.master = Volumen general
+engine.opt.audio.music = Volumen de musica
+engine.opt.audio.effects = Volumen de efectos
+engine.opt.audio.voices = Volumen de voces
+engine.opt.audio.ambient = Volumen ambiente
+engine.opt.video.resolution = Resolucion
+engine.opt.video.fullscreen = Pantalla completa
+engine.opt.video.vsync = Sincronia vertical
+engine.opt.video.quality = Calidad grafica
+engine.opt.game.language = Idioma
+engine.opt.game.subtitles = Subtitulos
+engine.opt.game.text_size = Tamano del texto
+engine.choice.video.quality.low = Baja
+engine.choice.video.quality.medium = Media
+engine.choice.video.quality.high = Alta
+engine.choice.video.quality.ultra = Ultra
+engine.controls.title = Controles
+engine.controls.profile = Perfil
+engine.controls.keyboard = Teclado
+engine.controls.gamepad = Mando
+engine.controls.reset_profile = Restaurar este perfil
+engine.controls.unassigned = (sin asignar)
+engine.controls.press_key = Pulsa una tecla...
+engine.controls.press_button = Pulsa un boton...
+engine.controls.hint_browse = Confirmar: cambiar    Der: anadir    Izq: restaurar    Cancelar: volver
+engine.controls.hint_capture = Pulsa la nueva asignacion    Esc / Start: cancelar
+engine.controls.hint_conflict = Confirmar: reasignar    Cancelar: mantener
+engine.controls.conflict = {src} ya se usa en: {used}
+engine.controls.cancelled = Cancelado
+engine.controls.kept = Se mantiene la asignacion anterior
+engine.controls.profile_reset = Perfil restaurado
+engine.controls.action_reset = {action} restaurada
+engine.controls.assigned = {src} asignada a {action}
+engine.controls.reassigned = {src} reasignada desde {from}
+engine.controls.assign_failed = No se pudo asignar: {err}. Usa Confirmar para sustituir
+engine.action.move_forward = Avanzar
+engine.action.move_back = Retroceder
+engine.action.move_left = Izquierda
+engine.action.move_right = Derecha
+engine.action.jump = Saltar
+engine.action.descend = Descender
+engine.action.run = Correr
+engine.action.interact = Interactuar

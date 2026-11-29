@@ -214,21 +214,21 @@ impl Schema {
         let mut s = Schema::new();
         for b in buses {
             let label = format!("Volumen {b}");
-            s = s.with(OptionDef::float(&format!("audio.{b}"), &label, "Audio", 0.0, 1.0, 0.05, 1.0));
+            s = s.with(OptionDef::float(&format!("audio.{b}"), &label, "audio", 0.0, 1.0, 0.05, 1.0));
         }
         if !resolutions.is_empty() {
-            s = s.with(OptionDef::choice("video.resolution", "Resolucion", "Video", resolutions, resolutions[0]));
+            s = s.with(OptionDef::choice("video.resolution", "Resolucion", "video", resolutions, resolutions[0]));
         }
         s = s
-            .with(OptionDef::boolean("video.fullscreen", "Pantalla completa", "Video", false))
-            .with(OptionDef::boolean("video.vsync", "Sincronia vertical", "Video", true))
-            .with(OptionDef::choice("video.quality", "Calidad grafica", "Video", &["low", "medium", "high", "ultra"], "high"));
+            .with(OptionDef::boolean("video.fullscreen", "Pantalla completa", "video", false))
+            .with(OptionDef::boolean("video.vsync", "Sincronia vertical", "video", true))
+            .with(OptionDef::choice("video.quality", "Calidad grafica", "video", &["low", "medium", "high", "ultra"], "high"));
         s = if languages.is_empty() {
-            s.with(OptionDef::new("game.language", "Idioma", "Juego", Kind::Text { max_len: 16 }, Value::Text("en".into())))
+            s.with(OptionDef::new("game.language", "Idioma", "game", Kind::Text { max_len: 16 }, Value::Text("en".into())))
         } else {
-            s.with(OptionDef::choice("game.language", "Idioma", "Juego", languages, languages[0]))
+            s.with(OptionDef::choice("game.language", "Idioma", "game", languages, languages[0]))
         };
-        s.with(OptionDef::boolean("game.subtitles", "Subtitulos", "Juego", true)).with(OptionDef::float("game.text_size", "Tamano del texto", "Juego", 0.75, 2.0, 0.25, 1.0))
+        s.with(OptionDef::boolean("game.subtitles", "Subtitulos", "game", true)).with(OptionDef::float("game.text_size", "Tamano del texto", "game", 0.75, 2.0, 0.25, 1.0))
     }
 }
 

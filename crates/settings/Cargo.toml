@@ -5,6 +5,7 @@ version.workspace = true
 description = "Opciones del jugador (audio, video, idioma, accesibilidad) y remapeo de controles, en texto `settings 1`, con pantalla de opciones sobre ui"
 
 [dependencies]
+i18n = { path = "../i18n" }
 input = { path = "../input", default-features = false }
 ui = { path = "../ui" }
 

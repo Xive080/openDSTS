@@ -264,14 +264,12 @@ fn open_events(args: &[String], map_path: &str, wrap: &dyn Fn(Box<dyn events::Ev
 
 /// `--strings DIR` y `--lang CODIGO`: carga los textos por idioma.
 #[cfg(feature = "i18n")]
-fn open_i18n(args: &[String]) -> Option<i18n::I18n> {
-    let dir = opt(args, "--strings")?;
+fn open_i18n(args: &[String]) -> i18n::I18n {
     let i = i18n::I18n::new();
-    match i.load_dir(&dir) {
-        Ok(langs) => println!("textos: {} idiomas en {dir}: {}", langs.len(), langs.join(", ")),
-        Err(e) => {
-            println!("AVISO: --strings {dir}: {e}");
-            return None;
+    if let Some(dir) = opt(args, "--strings") {
+        match i.load_dir(&dir) {
+            Ok(langs) => println!("textos: {} idiomas en {dir}: {}", langs.len(), langs.join(", ")),
+            Err(e) => println!("AVISO: --strings {dir}: {e}"),
         }
     }
     if let Some(l) = opt(args, "--lang") {
@@ -279,7 +277,7 @@ fn open_i18n(args: &[String]) -> Option<i18n::I18n> {
             println!("AVISO: --lang {l}: {e}");
         }
     }
-    Some(i)
+    i
 }
 
 fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<&str>) -> Result<Session, String> {
@@ -490,11 +488,14 @@ impl Session {
         let wrap = {
             let i = open_i18n(args);
             let fxl2 = self.fx_link.clone();
-            self.i18n = i.clone();
+            self.i18n = Some(i.clone());
+            // `say $clave` solo se traduce si el juego aporta textos (--strings); el catalogo del motor siempre vale para las opciones
+            let game_texts = opt(args, "--strings").is_some();
             move |h: Box<dyn events::EventHost>| -> Box<dyn events::EventHost> {
-                match &i {
-                    Some(i) => Box::new(app::fx_glue::I18nHost { inner: wrap(h), i18n: i.clone(), link: fxl2.clone() }),
-                    None => wrap(h),
+                if game_texts {
+                    Box::new(app::fx_glue::I18nHost { inner: wrap(h), i18n: i.clone(), link: fxl2.clone() })
+                } else {
+                    wrap(h)
                 }
             }
         };
@@ -514,11 +515,21 @@ impl Session {
     fn init_settings(&mut self, args: &[String]) {
         let Some(p) = opt(args, "--settings") else { return };
         #[cfg(feature = "i18n")]
-        let langs: Vec<String> = self.i18n.as_ref().map(|i| i.languages()).unwrap_or_default();
+        let langs: Vec<String> = self.i18n.as_ref().map(|i| {
+            // el idioma activo primero: es el valor por defecto de la opcion
+            let mut l = i.languages();
+            let a = i.active();
+            l.sort_by_key(|x| *x != a);
+            l
+        }).unwrap_or_default();
         #[cfg(not(feature = "i18n"))]
         let langs: Vec<String> = Vec::new();
         let langs: Vec<&str> = langs.iter().map(|s| s.as_str()).collect();
-        let (o, warns) = app::options_glue::OptionsGlue::load(&p, &langs);
+        #[cfg(feature = "i18n")]
+        let tr: Option<settings::screen::Tr> = self.i18n.as_ref().map(|i| std::rc::Rc::new(i.clone()) as settings::screen::Tr);
+        #[cfg(not(feature = "i18n"))]
+        let tr: Option<settings::screen::Tr> = None;
+        let (o, warns) = app::options_glue::OptionsGlue::load(&p, &langs, tr);
         for w in warns {
             println!("AVISO: {w}");
         }

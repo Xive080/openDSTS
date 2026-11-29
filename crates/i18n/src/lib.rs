@@ -45,6 +45,11 @@ pub use watch::I18n;
 
 use std::collections::HashMap;
 
+/// Idioma por defecto del catalogo del motor.
+pub const DEFAULT_LANG: &str = "es";
+const ENGINE_ES: &str = include_str!("../engine/es.strings");
+const ENGINE_EN: &str = include_str!("../engine/en.strings");
+
 /// Interfaz mínima para que `events`, `ui` u otros pidan textos sin depender del crate.
 pub trait Translate {
     /// Texto de `key` con variables; si falta devuelve `[key]`.
@@ -73,12 +78,23 @@ pub trait Translate {
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     tables: HashMap<String, Table>,
+    engine: HashMap<String, Table>,
     active: String,
     default_fallback: Option<String>,
 }
 
 impl Catalog {
-    pub fn new() -> Catalog { Catalog::default() }
+    /// Catalogo vacio de juego, con el catalogo por defecto del motor (claves `engine.*`, `es` y `en`) de respaldo.
+    pub fn new() -> Catalog {
+        let mut c = Catalog::default();
+        for src in [ENGINE_ES, ENGINE_EN] {
+            let t = Table::parse(src).expect("catalogo del motor valido");
+            c.engine.insert(t.lang.clone(), t);
+        }
+        c
+    }
+    /// Tabla del motor de un idioma (`es`, `en`).
+    pub fn engine_table(&self, lang: &str) -> Option<&Table> { self.engine.get(lang) }
 
     /// Añade (o reemplaza) un idioma ya parseado. El primero pasa a ser el activo.
     pub fn insert(&mut self, t: Table) {
@@ -94,16 +110,19 @@ impl Catalog {
         self.insert(t);
         Ok(l)
     }
+    /// Idiomas ofrecidos: los del juego; si no aporta ninguno, los del motor.
     pub fn languages(&self) -> Vec<&str> {
-        let mut v: Vec<&str> = self.tables.keys().map(|s| s.as_str()).collect();
+        let src = if self.tables.is_empty() { &self.engine } else { &self.tables };
+        let mut v: Vec<&str> = src.keys().map(|s| s.as_str()).collect();
         v.sort();
         v
     }
     pub fn table(&self, lang: &str) -> Option<&Table> { self.tables.get(lang) }
-    pub fn active(&self) -> &str { &self.active }
+    /// Idioma activo (`es` si nadie eligio otro).
+    pub fn active(&self) -> &str { if self.active.is_empty() { DEFAULT_LANG } else { &self.active } }
     /// Cambia el idioma activo; error si no está cargado.
     pub fn set_language(&mut self, lang: &str) -> Result<(), String> {
-        if !self.tables.contains_key(lang) {
+        if !self.languages().contains(&lang) {
             return Err(format!("idioma no cargado: {lang}"));
         }
         self.active = lang.to_string();
@@ -123,6 +142,12 @@ impl Catalog {
         }
         if let Some(d) = self.default_fallback.as_ref().and_then(|d| self.tables.get(d)) {
             if !out.iter().any(|o| o.lang == d.lang) { out.push(d); }
+        }
+        // respaldo del motor: idioma activo y por ultimo el por defecto; solo cubre claves que el juego no define
+        for l in [self.active(), DEFAULT_LANG] {
+            if let Some(e) = self.engine.get(l) {
+                if !out.iter().any(|o| std::ptr::eq(*o, e)) { out.push(e); }
+            }
         }
         out
     }

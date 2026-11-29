@@ -6,7 +6,7 @@
 //! - F10 abre/cierra la pantalla de opciones (la ventana). Mientras está abierta el juego queda bloqueado.
 //! - Volumen por bus (`audio.<bus>`), idioma (`game.language`) y controles se aplican en cuanto cambian.
 use input::{Input, UiAction};
-use settings::screen::{CaptureFeed, OptionsScreen, SharedSettings};
+use settings::screen::{default_tr, CaptureFeed, OptionsScreen, SharedSettings, Tr};
 use settings::{Schema, Settings};
 use state::{Inventory, Store};
 use std::cell::RefCell;
@@ -21,6 +21,7 @@ pub struct OptionsGlue {
     pub settings: SharedSettings,
     pub path: PathBuf,
     feed: CaptureFeed,
+    tr: Tr,
     stack: ScreenStack,
     store: Store,
     inv: Inventory,
@@ -28,11 +29,13 @@ pub struct OptionsGlue {
 
 impl OptionsGlue {
     /// Carga (o crea por defecto) las opciones de `path`. `languages`: idiomas ofrecidos. Devuelve los avisos de carga.
-    pub fn load(path: &str, languages: &[&str]) -> (OptionsGlue, Vec<String>) {
+    /// `tr`: traductor compartido (normalmente el `I18n` de la sesion, asi cambiar de idioma cambia la pantalla);
+    /// sin el se usa el catalogo del motor en su idioma por defecto.
+    pub fn load(path: &str, languages: &[&str], tr: Option<Tr>) -> (OptionsGlue, Vec<String>) {
         let schema = Schema::standard(&BUSES, &[], languages);
         let (st, warns) = Settings::load_or_default(std::path::Path::new(path), schema, input::ActionMap::standard(), 1, &[]);
         let settings: SharedSettings = Rc::new(RefCell::new(st));
-        (OptionsGlue { settings, path: PathBuf::from(path), feed: CaptureFeed::new(), stack: ScreenStack::new(), store: Store::new(), inv: Inventory::new() }, warns)
+        (OptionsGlue { settings, path: PathBuf::from(path), feed: CaptureFeed::new(), tr: tr.unwrap_or_else(default_tr), stack: ScreenStack::new(), store: Store::new(), inv: Inventory::new() }, warns)
     }
     pub fn is_open(&self) -> bool {
         !self.stack.is_empty()
@@ -41,7 +44,7 @@ impl OptionsGlue {
         if self.is_open() {
             self.stack.clear();
         } else {
-            self.stack.push(Box::new(OptionsScreen::new(self.settings.clone(), Some(self.path.clone()), self.feed.clone())));
+            self.stack.push(Box::new(OptionsScreen::with_tr(self.settings.clone(), Some(self.path.clone()), self.feed.clone(), self.tr.clone())));
         }
     }
     /// Perfil de teclado actual volcado a los enlaces de teclas del juego.
@@ -72,7 +75,7 @@ mod tests {
     fn carga_por_defecto_abre_y_cierra() {
         let p = std::env::temp_dir().join(format!("optglue_{}.settings", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        let (mut g, warns) = OptionsGlue::load(p.to_str().unwrap(), &["es", "en"]);
+        let (mut g, warns) = OptionsGlue::load(p.to_str().unwrap(), &["es", "en"], None);
         assert!(warns.is_empty(), "{warns:?}");
         assert!(!g.is_open());
         g.toggle();
@@ -91,7 +94,7 @@ mod tests {
     fn fichero_roto_da_defecto_con_aviso() {
         let p = std::env::temp_dir().join(format!("optglue_bad_{}.settings", std::process::id()));
         std::fs::write(&p, "esto no es un fichero\n").unwrap();
-        let (g, warns) = OptionsGlue::load(p.to_str().unwrap(), &[]);
+        let (g, warns) = OptionsGlue::load(p.to_str().unwrap(), &[], None);
         assert!(!warns.is_empty());
         assert!(g.settings.borrow().is_default());
         let _ = std::fs::remove_file(&p);

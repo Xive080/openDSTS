@@ -124,3 +124,25 @@ fn cat() -> Catalog { let mut c = Catalog::new(); c.load_str(EN).unwrap(); c.loa
     let c = cat(); let t: &dyn Translate = &c; assert_eq!(t.text("hello", &[("name", "B")]), "Hello, B!");
     let x = I18n::new(); x.insert_str(EN).unwrap(); let t: &dyn Translate = &x; assert!(t.has("hello"));
 }
+
+#[test]
+fn catalogo_del_motor_es_en_misma_claves_y_respaldo() {
+    use i18n::{Catalog, Translate};
+    let c = Catalog::new();
+    let (es, en) = (c.engine_table("es").unwrap(), c.engine_table("en").unwrap());
+    let ke: Vec<_> = es.entries.keys().collect();
+    let kn: Vec<_> = en.entries.keys().collect();
+    assert_eq!(ke, kn, "es y en deben tener las mismas claves");
+    assert!(ke.iter().all(|k| k.starts_with("engine.")));
+    assert_eq!(c.active(), "es");
+    assert_eq!(c.text("engine.yes", &[]), "Si");
+    let mut c = c;
+    c.set_language("en").unwrap();
+    assert_eq!(c.text("engine.yes", &[]), "Yes");
+    // un juego solo en frances cae al idioma por defecto del motor
+    let mut g = Catalog::new();
+    g.load_str("strings 1\n@lang fr\nengine.yes = Oui\n").unwrap();
+    assert_eq!(g.languages(), vec!["fr"]);
+    assert_eq!(g.text("engine.yes", &[]), "Oui");
+    assert_eq!(g.text("engine.no", &[]), "No");
+}
