@@ -14,6 +14,9 @@ geom = { path = "../geom" }
 input = { path = "../input", default-features = false }
 glam = "0.29"
 winit = "0.30"
+events = { path = "../events", optional = true }
+state = { path = "../state", optional = true }
 
 [features]
 gamepad = ["input/gamepad"]
+events = ["dep:events", "dep:state"]

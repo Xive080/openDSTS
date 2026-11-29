@@ -1,0 +1,8 @@
+[package]
+name = "events"
+edition.workspace = true
+version.workspace = true
+description = "Lenguaje de eventos agnostico (texto de linea), validador y ejecutor por pasos para juegos de rol por mapas"
+
+[dependencies]
+state = { path = "../state" }
