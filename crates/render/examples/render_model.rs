@@ -1,7 +1,7 @@
 //! Uso: render_model <nombre.geom> [salida.png] [--yaw grados] [--pitch grados] [--trim %] [--outlines] [--gamedata dir]
 //!   Etapas de iluminación (todas activas por defecto): [--flat] [--only-pbr] [--no-pbr] [--no-light] [--no-ibl] [--no-shadow] [--no-fog] [--no-sky] [--no-tonemap] [--exposure x]
 //! Dibuja el modelo con sus texturas de color a 1280x720 (sin ventana) y guarda un PNG.
-use render::{assets::Assets, bounds, robust_bounds, png::encode_png, Camera, Renderer, DEFAULT_GAMEDATA};
+use render::{assets::Assets, bounds, robust_bounds, png::encode_png, Camera, Renderer};
 
 fn opt(a: &[String], k: &str) -> Option<String> {
     a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned()
@@ -13,7 +13,7 @@ fn main() {
     let out = a.get(1).filter(|x| !x.starts_with("--")).cloned().unwrap_or_else(|| format!("{name}.png"));
     let yaw: f32 = opt(&a, "--yaw").map_or(30.0, |s| s.parse().unwrap());
     let pitch: f32 = opt(&a, "--pitch").map_or(15.0, |s| s.parse().unwrap());
-    let mut assets = Assets::open_gamedata(opt(&a, "--gamedata").unwrap_or(DEFAULT_GAMEDATA.into())).expect("gamedata");
+    let mut assets = Assets::open_gamedata(render::require_gamedata(opt(&a, "--gamedata")).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) })).expect("gamedata");
     let data = assets.read(name).unwrap_or_else(|| panic!("{name} no está en los .mvgl"));
     let g = geom::Geom::parse(&data).expect("geom inválido");
     let mut r = Renderer::new().expect("wgpu");

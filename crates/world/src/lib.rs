@@ -576,7 +576,7 @@ ambient 0.6 0.7 0.8 0.3 0.3 0.2
 entity inicio spawn
   pos 1 0 -2
 
-entity casa model game:chr003.geom
+entity casa model game:modelo_a.geom
   pos 3 0 4
   rot 0 0.7071068 0 0.7071068
   scale 2 2 2

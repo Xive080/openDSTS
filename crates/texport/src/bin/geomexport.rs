@@ -1,6 +1,6 @@
 //! Uso: geomexport <modelo.geom>... [--out DIR] [--tex DIR] [--gamedata DIR]
 //! Escribe DIR/<modelo>.glb (mallas, materiales con nombres de textura, esqueleto/skin). Las texturas
-//! referenciadas se exportan antes a --tex (por defecto /home/deck/DSTS-textures) si faltan y se enlazan
+//! referenciadas se exportan antes a --tex (por defecto ./out) si faltan y se enlazan
 //! con URI relativa. SOLO USO PRIVADO LOCAL: no meter en el repo.
 use std::path::{Path, PathBuf};
 use texport::*;
@@ -8,7 +8,7 @@ use texport::*;
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
-    let gd = opt("--gamedata").unwrap_or_else(|| GAMEDATA.to_string());
+    let gd = render::require_gamedata(opt("--gamedata")).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     let tex_dir = PathBuf::from(opt("--tex").unwrap_or_else(|| DEFAULT_OUT.to_string()));
     let out = PathBuf::from(opt("--out").unwrap_or_else(|| format!("{DEFAULT_OUT}/models")));
     let mut names = Vec::new();

@@ -2,7 +2,7 @@
 //! Posa el personaje con la paleta `M · W_anim · inv(W_rest)` (M = identidad: desconocida) y lo dibuja a 1280x720.
 use glam::Mat4;
 use render::skin::{joint_palette, to_3x4, world_matrices, Mat3x4, IDENTITY_3X4};
-use render::{assets::Assets, bounds, png::encode_png, vertex, Camera, Renderer, DEFAULT_GAMEDATA};
+use render::{assets::Assets, bounds, png::encode_png, vertex, Camera, Renderer};
 
 fn opt(a: &[String], k: &str) -> Option<String> {
     a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned()
@@ -16,7 +16,7 @@ fn main() {
     let out = pos.get(3).cloned().cloned().unwrap_or_else(|| format!("{aname}.f{frame}.png"));
     let yaw: f32 = opt(&a, "--yaw").map_or(30.0, |s| s.parse().unwrap());
     let pitch: f32 = opt(&a, "--pitch").map_or(15.0, |s| s.parse().unwrap());
-    let mut assets = Assets::open_gamedata(opt(&a, "--gamedata").unwrap_or(DEFAULT_GAMEDATA.into())).expect("gamedata");
+    let mut assets = Assets::open_gamedata(render::require_gamedata(opt(&a, "--gamedata")).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) })).expect("gamedata");
     let gdata = assets.read(gname).unwrap_or_else(|| panic!("{gname} no está"));
     let g = geom::Geom::parse(&gdata).expect("geom inválido");
     let adata = assets.read(aname).unwrap_or_else(|| panic!("{aname} no está"));

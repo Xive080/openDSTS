@@ -1,7 +1,7 @@
 //! Iluminación y materiales "estilo juego": parámetros, etapas activables y matemática pura (testeable)
 //! de cascadas de sombra, tonemapping filmic y decodificación de tangentes.
 //!
-//! Procedencia de las constantes por defecto (captura RenderDoc `dsts_frame9586.rdc`, parque; búsqueda de
+//! Procedencia de las constantes por defecto (captura RenderDoc del juego de referencia, parque; búsqueda de
 //! vec4 consecutivos en los buffers de constantes del frame):
 //! - Dirección HACIA el sol `(-0.34063, 0.76604, 0.54511)` (elevación 50°): aparece en los registros de luz
 //!   (tipo "sol", w = 1 / sombra) con repeticiones en todo el frame. CONFIRMED (valor), HIGH (significado).

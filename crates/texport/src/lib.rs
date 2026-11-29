@@ -9,8 +9,8 @@ use mvgl::Archive;
 use render::png::encode_png;
 use std::path::{Path, PathBuf};
 
-pub const GAMEDATA: &str = render::DEFAULT_GAMEDATA;
-pub const DEFAULT_OUT: &str = "/home/deck/DSTS-textures";
+/// Carpeta de salida por defecto (relativa al directorio actual).
+pub const DEFAULT_OUT: &str = "out";
 pub const FACES: [&str; 6] = ["px", "nx", "py", "ny", "pz", "nz"];
 
 /// Archivos del juego (patch primero: gana el primero que contenga la entrada).

@@ -1,5 +1,5 @@
 //! Las mallas son listas de triángulos como TIRAS con reinicio 0xFFFF (topología de tira, CONFIRMADO visualmente).
-//! Renderizador offscreen (wgpu) para modelos .geom de DSTS: texturas BC, skinning por paleta y PNG.
+//! Renderizador offscreen (wgpu) para modelos .geom: texturas BC, skinning por paleta y PNG.
 //! Sala limpia; solo lectura de los datos del juego.
 
 pub mod assets;
@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use vertex::Vertex;
 use wgpu::util::DeviceExt;
 
-pub use assets::{Assets, DEFAULT_GAMEDATA};
+pub use assets::{gamedata_dir, require_gamedata, Assets, GAMEDATA_ENV};
 pub use wgpu;
 pub use bloom::Post;
 pub use lighting::{Lighting, Stages};
@@ -1510,10 +1510,10 @@ fn draw_run<'a>(pass: &mut wgpu::RenderPass<'a>, dm: &'a DrawMesh, list: bool, l
     }
 }
 
-/// `DSTS_NO_SHADOW_CACHE=1` apaga la cache de sombras estaticas (para comparar capturas con y sin ella).
+/// `ENGINE_NO_SHADOW_CACHE=1` apaga la cache de sombras estaticas (para comparar capturas con y sin ella).
 fn no_shadow_cache() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("DSTS_NO_SHADOW_CACHE").is_some())
+    *V.get_or_init(|| std::env::var_os("ENGINE_NO_SHADOW_CACHE").is_some())
 }
 
 /// Estado persistente del mapa de sombras entre fotogramas.

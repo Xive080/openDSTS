@@ -2,7 +2,7 @@
 //!   Etapas de iluminación: [--flat] [--only-pbr] [--no-pbr] [--no-light] [--no-ibl] [--no-shadow] [--no-fog] [--no-sky] [--no-tonemap] [--exposure x]
 //!   Luces y postproceso: [--night] [--no-lights] [--no-tiles] [--lights N] [--lamp x,y,z,int,radio] [--no-bloom] [--bloom x] [--bloom-threshold x] [--saturation x] [--contrast x] [--tint r,g,b]
 //! Carga un .dmap completo (glTF, modelos del juego, primitivas `proc:*`, terreno) y lo renderiza a PNG. Ver `render::map`.
-use render::{assets::Assets, map, png::encode_png, Extras, FrameOpts, Renderer, DEFAULT_GAMEDATA};
+use render::{assets::Assets, map, png::encode_png, Extras, FrameOpts, Renderer};
 
 fn opt(a: &[String], k: &str) -> Option<String> {
     a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned()
@@ -18,7 +18,7 @@ fn main() {
         let (x, y) = s.split_once('x').expect("--size AxB");
         (x.parse().unwrap(), y.parse().unwrap())
     });
-    let mut assets = Assets::open_gamedata(opt(&a, "--gamedata").unwrap_or(DEFAULT_GAMEDATA.into())).expect("gamedata");
+    let mut assets = Assets::open_gamedata(render::require_gamedata(opt(&a, "--gamedata")).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) })).expect("gamedata");
     let mut r = Renderer::new().expect("wgpu");
     println!("GPU: {}", r.adapter_name);
     let base = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));

@@ -6,7 +6,7 @@ use texport::*;
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
-    let gd = opt("--gamedata").unwrap_or_else(|| GAMEDATA.to_string());
+    let gd = render::require_gamedata(opt("--gamedata")).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     let out = std::path::PathBuf::from(opt("--out").unwrap_or_else(|| DEFAULT_OUT.to_string()));
     let mip: usize = opt("--mip").map_or(0, |s| s.parse().expect("--mip N"));
     let mut game = Game::open(&gd).unwrap_or_else(|e| panic!("{gd}: {e}"));

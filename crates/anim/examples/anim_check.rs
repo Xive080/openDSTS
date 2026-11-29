@@ -1,12 +1,11 @@
-//! Uso: anim_check [patch.dx11.mvgl] [--dump]  -> decodifica todas las .anim y valida.
+//! Uso: anim_check <archivo.mvgl> [--dump]  -> decodifica todas las .anim y valida.
 //! Con --extract DIR vuelca las .anim a DIR (para comparar con el Python; no publicar). Con --dump imprime por archivo una línea comparable con `anim_decode.py --dump`.
 use anim::Anim;
-const DEF: &str = "/home/deck/.local/share/Steam/steamapps/common/Digimon Story Time Stranger/gamedata/patch.dx11.mvgl";
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let dump = a.iter().any(|x| x == "--dump");
     let extract = a.iter().position(|x| x == "--extract").and_then(|i| a.get(i + 1)).cloned();
-    let path = a.iter().filter(|x| !x.starts_with("--") && Some(*x) != extract.as_ref()).next().map_or(DEF, |s| s.as_str());
+    let path = a.iter().filter(|x| !x.starts_with("--") && Some(*x) != extract.as_ref()).next().map(|s| s.as_str()).unwrap_or_else(|| { eprintln!("uso: anim_check <archivo.mvgl> [--dump] [--extract DIR]"); std::process::exit(2) });
     let mut ar = mvgl::Archive::open(path).expect("no abre el mvgl");
     let list: Vec<_> = ar.entries.iter().filter(|e| e.ext == "anim").cloned().collect();
     let (mut total, mut fail, mut stat, mut dynamic, mut exact, mut inexact) = (0, 0, 0, 0, 0, 0);

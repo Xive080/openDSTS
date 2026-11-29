@@ -106,9 +106,46 @@ fn is_closing(c: char) -> bool {
     "、。，．・：；？！）」』】〕〉》ー々ぁぃぅぇぉっゃゅょゎ!?),.;:".contains(c)
 }
 
+/// Mensaje de aviso si no hay fuente vectorial y `text` trae caracteres fuera de la bitmap
+/// (acentos, eñe, signos invertidos...), que saldrían como `?`. `None` si todo es representable.
+pub fn missing_font_warning(fonts: &FontSet, text: &str) -> Option<String> {
+    if fonts.has_vector() {
+        return None;
+    }
+    let bad: Vec<char> = text.chars().filter(|c| !(c.is_ascii_graphic() || matches!(c, ' ' | '\n' | '\t'))).collect();
+    if bad.is_empty() {
+        return None;
+    }
+    let ej: String = bad.iter().take(5).collect();
+    Some(format!("AVISO ui: no hay fuente vectorial cargada y el texto tiene caracteres que la fuente bitmap no dibuja ({ej}); saldran como '?'. Pase --ui-font fuente.ttf (o cargue una con FontSet::load)."))
+}
+
+static FONT_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Emite por stderr, UNA sola vez por proceso, el aviso de [`missing_font_warning`].
+/// Devuelve `true` si lo emitió en esta llamada.
+pub fn warn_missing_font_once(fonts: &FontSet, text: &str) -> bool {
+    warn_once_with(&FONT_WARNED, fonts, text, |m| eprintln!("{m}"))
+}
+
+fn warn_once_with(flag: &std::sync::atomic::AtomicBool, fonts: &FontSet, text: &str, out: impl FnOnce(&str)) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if flag.load(SeqCst) {
+        return false;
+    }
+    match missing_font_warning(fonts, text) {
+        Some(m) if !flag.swap(true, SeqCst) => { out(&m); true }
+        _ => false,
+    }
+}
+
 /// Maqueta `text` (ya sin marcas) a `px` píxeles. `max_width`: ancho de la caja para ajustar líneas
 /// (`None` = sin ajuste). `spacing`: multiplicador del interlineado (1.0 = el de la fuente).
 pub fn layout(fonts: &FontSet, text: &[StyledChar], px: f32, max_width: Option<f32>, align: Align, spacing: f32) -> TextLayout {
+    if !fonts.has_vector() {
+        let plain: String = text.iter().map(|s| s.ch).collect();
+        warn_missing_font_once(fonts, &plain);
+    }
     let m = fonts.line_metrics(px);
     let line_h = m.height() * spacing;
     let adv: Vec<f32> = text.iter().map(|s| if s.ch == '\t' { fonts.advance(' ', px) * 4.0 } else { fonts.advance(s.ch, px) }).collect();
@@ -240,5 +277,31 @@ impl Typewriter {
             return 0.0;
         }
         text.iter().map(|s| (if s.ch != ' ' && s.ch != '\n' { 1.0 / self.cps } else { 0.0 }) + if ".!?,;:。、！？，".contains(s.ch) { self.pause } else { 0.0 }).sum()
+    }
+}
+
+#[cfg(test)]
+mod aviso_fuente_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn avisa_solo_con_caracteres_fuera_de_la_bitmap() {
+        let f = FontSet::new();
+        assert!(missing_font_warning(&f, "Hola, mundo 123").is_none());
+        let m = missing_font_warning(&f, "¿Camión?").unwrap();
+        assert!(m.contains("--ui-font") && m.contains('¿') && m.contains('ó'));
+    }
+
+    #[test]
+    fn una_sola_vez() {
+        let f = FontSet::new();
+        let flag = AtomicBool::new(false);
+        let mut n = 0;
+        assert!(!warn_once_with(&flag, &f, "solo ascii", |_| n += 1));
+        assert!(warn_once_with(&flag, &f, "año", |_| n += 1));
+        assert!(!warn_once_with(&flag, &f, "otra ñ", |_| n += 1));
+        assert_eq!(n, 1);
+        assert!(flag.load(Ordering::SeqCst));
     }
 }

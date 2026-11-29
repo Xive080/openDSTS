@@ -3,7 +3,7 @@
 //! Renderiza una escena (terreno procedural + modelos del juego + primitivas) a PNG. Ver `scenes/claro.txt`.
 use glam::{Mat4, Quat, Vec3};
 use render::scene::{self, Item, Y};
-use render::{assets::Assets, png::encode_png, Blend, Camera, Instance, Model, ProcMaterial, Renderer, DEFAULT_GAMEDATA};
+use render::{assets::Assets, png::encode_png, Blend, Camera, Instance, Model, ProcMaterial, Renderer};
 use std::collections::HashMap;
 
 fn opt(a: &[String], k: &str) -> Option<String> {
@@ -26,7 +26,7 @@ fn main() {
     sc.camera.dist = f("--dist", sc.camera.dist);
     sc.camera.fov = f("--fov", sc.camera.fov);
 
-    let mut assets = Assets::open_gamedata(opt(&a, "--gamedata").unwrap_or(DEFAULT_GAMEDATA.into())).expect("gamedata");
+    let mut assets = Assets::open_gamedata(render::require_gamedata(opt(&a, "--gamedata")).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) })).expect("gamedata");
     let mut r = Renderer::new().expect("wgpu");
     r.skip_untextured = true;
     sc.env.lighting.apply_cli(&a);

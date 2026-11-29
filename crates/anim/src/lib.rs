@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn muestras() {
-        let dir = "/home/deck/DSTS-research/Experiments/Evidence/anim-samples";
+        let Ok(dir) = std::env::var("ENGINE_ANIM_SAMPLES") else { return };
         let mut n = 0;
         for i in 0..4 {
             let Ok(d) = std::fs::read(format!("{dir}/anim{i}.bin")) else { continue };
