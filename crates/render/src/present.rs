@@ -56,12 +56,20 @@ impl Renderer {
     pub fn configure_surface(&self, surface: &wgpu::Surface, w: u32, h: u32) -> wgpu::SurfaceConfiguration {
         let caps = surface.get_capabilities(&self.adapter);
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        // ENGINE_PRESENT=fifo|mailbox|immediate|relaxed (diagnostico; si el modo no existe se usa Fifo)
+        let want = match std::env::var("ENGINE_PRESENT").ok().as_deref() {
+            Some("mailbox") => wgpu::PresentMode::Mailbox,
+            Some("immediate") => wgpu::PresentMode::Immediate,
+            Some("relaxed") => wgpu::PresentMode::FifoRelaxed,
+            _ => wgpu::PresentMode::Fifo,
+        };
+        let present_mode = if caps.present_modes.contains(&want) { want } else { wgpu::PresentMode::Fifo };
         let cfg = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: w.max(1),
             height: h.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
