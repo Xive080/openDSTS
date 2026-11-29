@@ -9,8 +9,10 @@ pub mod bloom;
 mod ao;
 mod fx;
 pub mod gltf_scene;
+pub mod inspector;
 pub mod lights;
 pub mod map;
+pub mod overlay;
 pub mod lighting;
 pub mod png;
 pub mod present;
@@ -31,6 +33,7 @@ pub use wgpu;
 pub use bloom::Post;
 pub use lighting::{Lighting, Stages};
 pub use lights::{FrameOpts, Light, LightType};
+pub use overlay::Overlay;
 pub use skin::Mat3x4;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -133,9 +136,11 @@ pub struct Extras<'a> {
     pub post: Post,
     /// Repartir las luces por tiles de pantalla (si no, el shader recorre la lista global).
     pub tiles: bool,
+    /// Superposición 2D (texto/rectángulos) que se dibuja tras el postproceso; `None` = nada.
+    pub overlay: Option<&'a Overlay>,
 }
 impl Extras<'_> {
-    pub const NONE: Extras<'static> = Extras { lights: &[], post: Post::OFF, tiles: true };
+    pub const NONE: Extras<'static> = Extras { lights: &[], post: Post::OFF, tiles: true, overlay: None };
 }
 
 /// Una instancia de un modelo en la escena: transformación de modelo a mundo.
@@ -296,6 +301,13 @@ fn box_outside(vp: &Mat4, m: Option<&Mat4>, lo: Vec3, hi: Vec3, z_planes: bool) 
     out.iter().any(|&o| o)
 }
 
+impl Model {
+    /// Triángulos del modelo (aproximado para tiras: `índices - 2` por malla).
+    pub fn triangle_count(&self) -> u64 {
+        self.draws.iter().map(|d| if d.list { d.icount as u64 / 3 } else { (d.icount as u64).saturating_sub(2) }).sum()
+    }
+}
+
 pub struct Model {
     pub draws: Vec<DrawMesh>,
     pub textures_ok: usize,
@@ -315,6 +327,7 @@ pub struct Renderer {
     timer: Option<GpuTimer>,
     /// Tiempo de GPU (ms) del último `render_scene_ex`, si hay soporte de marcas de tiempo.
     pub last_gpu_ms: std::cell::Cell<Option<f32>>,
+    pub(crate) overlay: overlay::OverlayGpu,
     /// Desglose (ms) del último fotograma medido: sombras, escena (prepasada+color), AO, postproceso.
     pub last_pass_ms: std::cell::Cell<[f32; 4]>,
     /// Tiempo de animación (s) para el viento y el agua; lo fija la aplicación antes de dibujar.
@@ -646,6 +659,7 @@ impl Renderer {
             read: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 48, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
         });
         Ok(Self {
+            overlay: overlay::OverlayGpu::new(&device, &queue, COLOR_FORMAT),
             timer,
             last_gpu_ms: Default::default(),
             last_pass_ms: Default::default(),
@@ -938,6 +952,11 @@ impl Renderer {
     }
 
     /// Dibuja el modelo a `w`x`h` y devuelve RGBA8 (sRGB) de la imagen final.
+    /// Triángulos que dibuja una lista de instancias (aproximado: una tira cuenta `índices - 2`; sin LOD ni descartes).
+    pub fn scene_triangles(insts: &[Instance]) -> u64 {
+        insts.iter().map(|i| i.model.triangle_count()).sum()
+    }
+
     pub fn render(&self, model: &Model, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
         let mut env = Env { lighting: self.lighting, ..Env::default() };
         if !self.lighting.stages.light {
@@ -1387,6 +1406,9 @@ impl Renderer {
             }
             let _keep = fx_tex;
             self.bloom.encode(d, &mut enc, cur_view.as_ref().unwrap_or(&rview), &self.black, &out, &ex.post, st.tonemap, None, (w, h));
+        }
+        if let Some(ov) = ex.overlay {
+            self.overlay.encode(d, &self.queue, &mut enc, &resolve.create_view(&Default::default()), ov, (w, h));
         }
         if let Some(t) = timer {
             enc.write_timestamp(&t.qs, 1);

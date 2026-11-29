@@ -1,6 +1,9 @@
 //! Uso: app <mapa.dmap> [--headless | --window] [--screenshot out.png] [--frames N] [--script "w@0-2;space@2.5-2.6"] [--size AxB] [--gamedata dir]
 //!   Sin --screenshot ni --headless abre una ventana (WASD mover, ratón cámara, Espacio salto, Esc salir,
-//!   F1 sombras, F2 niebla, F3 cámara libre: WASD vuela, Espacio sube, Shift baja, F4 bloom, F5 modo noche, F6 luces).
+//!   F1 sombras, F2 niebla, F3 inspector (superposición con fps, ms por pasada, recuentos, cámara y calidad), F4 bloom, F5 modo noche,
+//!   F6 luces, F7 cámara libre: WASD vuela, Espacio sube, Shift baja).
+//!   --events guion.ev (feature `events`): eventos de juego; los triggers del mapa disparan `when trigger NOMBRE` (ver crate `events`).
+//!   --overlay: el inspector arranca visible (también sale en --screenshot y --headless).
 //!   Luces/postproceso por línea de órdenes: --night --no-lights --no-tiles --lights N --no-bloom --bloom x --exposure x
 //!   --saturation x --contrast x --tint r,g,b (ver `render::FrameOpts`).
 //!   --headless: sin ventana; simula N fotogramas (60 Hz, por defecto 300), imprime la posición cada medio segundo
@@ -15,7 +18,7 @@ use app::game::{Game, Input};
 use app::script::Script;
 use glam::{Mat4, Vec3};
 use render::map::{self, MapScene};
-use render::{assets::Assets, png::encode_png, proc::MeshBuilder, Env, Extras, FrameOpts, Instance, Light, Model, Post, ProcMaterial, Renderer, DEFAULT_GAMEDATA};
+use render::{assets::Assets, inspector::{draw_inspector, InspectorData}, Overlay, png::encode_png, proc::MeshBuilder, Env, Extras, FrameOpts, Instance, Light, Model, Post, ProcMaterial, Renderer, DEFAULT_GAMEDATA};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -150,10 +153,17 @@ struct Session {
     lights_on: bool,
     post: Post,
     tiles: bool,
+    /// Superposición del inspector: lista de dibujo, visibilidad (F3, `--overlay`) y fps medidos.
+    overlay: Overlay,
+    overlay_on: bool,
+    fps: f32,
     fog: (f32, f32),
     t: f32,
     held: Input,
     frame: u32,
+    /// Eventos de juego (`--events guion.ev`, feature `events`).
+    #[cfg(feature = "events")]
+    ev: Option<app::events_glue::EventGlue>,
 }
 
 /// Personaje provisional: cilindro con un "morro" que marca el frente (+Z local).
@@ -169,6 +179,20 @@ fn player_model(r: &mut Renderer, assets: &mut Assets) -> Model {
 }
 fn collide_params() -> collide::ControllerParams {
     collide::ControllerParams::default()
+}
+
+/// `--events guion.ev` (feature `events`): carga el guion de eventos de la sesión.
+#[cfg(feature = "events")]
+fn open_events(args: &[String], map_path: &str) -> Option<app::events_glue::EventGlue> {
+    let p = opt(args, "--events")?;
+    let name = std::path::Path::new(map_path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    match app::events_glue::EventGlue::open(&p, &name) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            println!("AVISO: --events {p}: {e}");
+            None
+        }
+    }
 }
 
 fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<&str>) -> Result<Session, String> {
@@ -246,7 +270,9 @@ fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<
         d.lugar = Some(Vec3::new(m.0[12], 0.0, m.0[14]));
     }
     let env = map.env;
-    Ok(Session { next: None, map_path: map_path.to_string(), digi, fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0 })
+    Ok(Session { next: None, map_path: map_path.to_string(), digi, fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, overlay: Overlay::new(), overlay_on: cfg.args.iter().any(|x| x == "--overlay"), fps: 0.0, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0,
+        #[cfg(feature = "events")]
+        ev: open_events(&cfg.args, map_path) })
 }
 
 impl Session {
@@ -302,7 +328,34 @@ impl Session {
         self.map.animate(r, self.t);
     }
     fn extras(&self) -> Extras<'_> {
-        Extras { lights: if self.lights_on { &self.lights } else { &[] }, post: self.post, tiles: self.tiles }
+        Extras { lights: if self.lights_on { &self.lights } else { &[] }, post: self.post, tiles: self.tiles, overlay: self.overlay_on.then_some(&self.overlay) }
+    }
+    /// Reconstruye el panel del inspector con los datos actuales (tamaño de pantalla `size`, para escalar el texto).
+    fn build_overlay(&mut self, r: &Renderer, (_w, h): (u32, u32)) {
+        self.overlay.clear();
+        if !self.overlay_on {
+            return;
+        }
+        let insts = self.instances();
+        let cam = self.game.camera();
+        let d = cam.target - cam.eye;
+        let p = self.game.pos();
+        let data = InspectorData {
+            fps: self.fps,
+            gpu_ms: r.last_gpu_ms.get(),
+            pass_ms: r.last_pass_ms.get(),
+            instances: insts.len(),
+            lights: if self.lights_on { self.lights.len() } else { 0 },
+            triangles: Renderer::scene_triangles(&insts),
+            cam_pos: cam.eye.to_array(),
+            cam_yaw: d.x.atan2(d.z),
+            player_pos: Some(p.to_array()),
+            player_yaw: Some(self.game.heading),
+            quality: self.post.quality,
+        };
+        drop(insts);
+        self.overlay.scale = if h >= 900 { 2 } else { 1 };
+        draw_inspector(&mut self.overlay, 8.0, 8.0, &data);
     }
     fn press(&mut self, key: &str) {
         match key {
@@ -337,6 +390,10 @@ impl Session {
                 println!("niebla: {on}");
             }
             "f3" => {
+                self.overlay_on ^= true;
+                println!("inspector: {}", self.overlay_on);
+            }
+            "f7" => {
                 self.game.toggle_free();
                 println!("cámara libre: {}", self.game.free);
             }
@@ -348,11 +405,19 @@ impl Session {
         self.held = inp;
         for ev in self.game.update(dt, &inp) {
             println!("[trigger] {ev}");
+            #[cfg(feature = "events")]
+            if let Some(g) = &mut self.ev {
+                g.on_trigger(&ev);
+            }
             if let Some(rest) = ev.strip_prefix("ir:") {
                 let (m, sp) = rest.split_once('@').map_or((rest, None), |(a, b)| (a, Some(b.to_string())));
                 let dir = std::path::Path::new(&self.map_path).parent().unwrap_or(std::path::Path::new("."));
                 self.next = Some((dir.join(m).to_string_lossy().to_string(), sp));
             }
+        }
+        #[cfg(feature = "events")]
+        if let Some(g) = &mut self.ev {
+            g.tick(dt as f64);
         }
         self.t += dt;
         self.frame += 1;
@@ -405,6 +470,15 @@ impl Session {
     fn screenshot(&mut self, r: &Renderer, path: &str, (w, h): (u32, u32)) {
         r.anim_time.set(self.t);
         self.prep(r);
+        if self.overlay_on {
+            // un fotograma previo con medicion de GPU para que el panel muestre tiempos reales
+            r.gpu_timing.set(true);
+            let t = Instant::now();
+            let _ = r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &Extras { overlay: None, ..self.extras() });
+            self.fps = 1.0 / t.elapsed().as_secs_f32().max(1e-6);
+            r.gpu_timing.set(false);
+            self.build_overlay(r, (w, h));
+        }
         let img = r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &self.extras());
         std::fs::write(path, encode_png(w, h, &img)).unwrap();
         println!("captura escrita: {path} ({w}x{h})");
@@ -659,6 +733,8 @@ impl State {
         let (w, h) = (self.cfg_surf.width, self.cfg_surf.height);
         self.r.anim_time.set(self.s.t);
         self.s.prep(&self.r);
+        self.r.gpu_timing.set(self.s.overlay_on);
+        self.s.build_overlay(&self.r, (w, h));
         let ok = self.r.render_to_surface(&self.surface, &self.presenter, &self.s.instances(), &self.s.env, &self.s.game.camera(), w, h, &self.s.extras());
         if !ok {
             let size = self.window.inner_size();
@@ -666,6 +742,7 @@ impl State {
         }
         self.fps_n += 1;
         if self.fps_t.elapsed().as_secs_f32() >= 1.0 {
+            self.s.fps = self.fps_n as f32 / self.fps_t.elapsed().as_secs_f32();
             let p = self.s.game.pos();
             self.window.set_title(&format!("DSTS engine - {} fps - ({:.1}, {:.1}, {:.1})", self.fps_n, p.x, p.y, p.z));
             if cfg.frames.is_some() {
@@ -719,6 +796,7 @@ impl ApplicationHandler for App {
                     KeyCode::F1 if down && !event.repeat => st.s.press("f1"),
                     KeyCode::F2 if down && !event.repeat => st.s.press("f2"),
                     KeyCode::F3 if down && !event.repeat => st.s.press("f3"),
+                    KeyCode::F7 if down && !event.repeat => st.s.press("f7"),
                     KeyCode::F4 if down && !event.repeat => st.s.press("f4"),
                     KeyCode::F5 if down && !event.repeat => st.s.press("f5"),
                     KeyCode::F6 if down && !event.repeat => st.s.press("f6"),
