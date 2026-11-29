@@ -9,3 +9,6 @@ pub mod events_glue;
 pub mod ui_glue;
 #[cfg(feature = "audio")]
 pub mod audio_glue;
+pub mod fx_glue;
+#[cfg(all(feature = "settings", feature = "events"))]
+pub mod options_glue;

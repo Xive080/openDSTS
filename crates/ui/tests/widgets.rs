@@ -554,7 +554,7 @@ fn captura_de_dialogo_con_opcion() {
     let env = Env::default();
     let base = r.render_scene_ex(&[], &env, &cam, w, h, &Extras::NONE);
     let dir = std::env::var("UI_CAPTURE_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
-    let mut shot = |s: &Sim, u: &mut Ui, nombre: &str| {
+    let shot = |s: &Sim, u: &mut Ui, nombre: &str| {
         u.begin_frame(w, h);
         s.h.draw(u);
         hud.draw(u);

@@ -19,8 +19,20 @@ events = { path = "../events" }
 state = { path = "../state", optional = true }
 ui = { path = "../ui", optional = true }
 audio = { path = "../audio", optional = true }
+particles = { path = "../particles", optional = true }
+nav = { path = "../nav", optional = true }
+i18n = { path = "../i18n", optional = true }
+settings = { path = "../settings", optional = true }
 
 [features]
+# Partículas (crate `particles`): comandos `particles`/`particles_stop`, --particles y emisores `prop particles` del mapa.
+particles = ["dep:particles"]
+# Navegación (crate `nav`): comando `npc_goto`, NPCs `custom npc`, --nav y --nav-debug.
+nav = ["dep:nav"]
+# Textos por clave (crate `i18n`): `say Quien $clave`, --lang, --strings y comando `lang`.
+i18n = ["dep:i18n", "events"]
+# Opciones del jugador (crate `settings`): --settings, volumen/idioma desde opciones y pantalla de opciones (F10).
+settings = ["dep:settings", "events"]
 gamepad = ["input/gamepad"]
 events = ["dep:state", "dep:ui"]
 # Audio (crate `audio`, solo std): --music/--sfx, comandos de audio en eventos, emisores del mapa. Sin dispositivo.

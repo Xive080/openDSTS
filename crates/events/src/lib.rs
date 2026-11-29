@@ -27,6 +27,7 @@
 pub mod camera_cmds;
 pub mod cond;
 pub mod edit;
+pub mod fx_cmds;
 pub mod host;
 pub mod reload;
 pub mod runner;

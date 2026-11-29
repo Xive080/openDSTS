@@ -144,6 +144,13 @@ pub fn validate(sc: &Script, opts: &ValidateOpts) -> Vec<Issue> {
                     if crate::camera_cmds::is_camera_command(name) {
                         continue;
                     }
+                    // partículas, navegación, parámetros de animación e idioma (crate::fx_cmds)
+                    if let Err(m) = crate::fx_cmds::parse_fx(name, &a) {
+                        push(true, l, m);
+                    }
+                    if crate::fx_cmds::is_fx_command(name) {
+                        continue;
+                    }
                     if opts.commands.as_ref().is_some_and(|s| !s.contains(name)) {
                         push(true, l, format!("comando desconocido para este anfitrión: {name}"));
                     }
@@ -234,6 +241,28 @@ mod tests {
     use super::*;
     fn v(src: &str) -> Vec<Issue> { validate(&Script::parse(src).unwrap(), &ValidateOpts::default()) }
     fn has(is: &[Issue], s: &str) -> bool { is.iter().any(|i| i.msg.contains(s)) }
+    #[test]
+    fn comandos_de_efectos_navegacion_y_animacion() {
+        let ok = v("event x\n when trigger t\n particles humo en horno\n particles_stop humo\n npc_goto ana 1 0 2\n anim_param ana vel 0.5\n lang es\n");
+        assert!(!has_errors(&ok), "{ok:?}");
+        // con lista cerrada de comandos del anfitrión siguen siendo válidos
+        let o = ValidateOpts { commands: Some(BTreeSet::new()), ..Default::default() };
+        assert!(!has_errors(&validate(&Script::parse("event x\n when trigger t\n npc_goto ana 1 0 2\n").unwrap(), &o)));
+        for (src, msg) in [
+            ("particles", "uso"),
+            ("particles humo 1 2", "uso"),
+            ("particles humo 1 2 x", "no es un número"),
+            ("npc_goto ana 1 2", "uso"),
+            ("npc_goto ana 1 2 3 ya", "nowait"),
+            ("anim_param ana vel", "uso"),
+            ("anim_param ana vel mucho", "no es un número"),
+            ("lang", "uso"),
+            ("particles_stop a b", "uso"),
+        ] {
+            let r = v(&format!("event x\n when trigger t\n {src}\n"));
+            assert!(has_errors(&r) && has(&r, msg), "{src}: {r:?}");
+        }
+    }
     #[test]
     fn script_limpio() {
         let r = v("define flag a false\nevent x\n when trigger t\n if flag a == false\n say \"hola\"\n set flag a true\n goto y\nevent y\n end\n");

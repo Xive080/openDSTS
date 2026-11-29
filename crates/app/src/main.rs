@@ -161,6 +161,22 @@ struct Session {
     game: Game,
     /// Enlace del anfitrión de comandos de cámara de los guiones con la cámara de este mapa.
     cam_link: app::cam_glue::CamLink,
+    /// Efectos, NPCs y parámetros de animación del mapa; `fx_link` es lo que ven los comandos de los guiones.
+    fx: std::rc::Rc<std::cell::RefCell<app::fx_glue::Fx>>,
+    fx_link: app::fx_glue::FxLink,
+    /// Cilindro provisional de los NPC y rejilla de `--nav-debug`.
+    #[cfg(feature = "nav")]
+    npc_model: Option<Model>,
+    #[cfg(feature = "nav")]
+    nav_debug: Vec<Model>,
+    /// Opciones del jugador (`--settings`); sobreviven al cambio de mapa.
+    #[cfg(all(feature = "settings", feature = "events"))]
+    opts: Option<app::options_glue::OptionsGlue>,
+    /// Textos por clave (`--strings`).
+    #[cfg(feature = "i18n")]
+    i18n: Option<i18n::I18n>,
+    /// Los controles cambiaron: la ventana vuelca el perfil a sus teclas.
+    controls_dirty: bool,
     env: Env,
     /// Entorno de día guardado mientras el modo noche está activo.
     day_env: Option<Env>,
@@ -246,6 +262,26 @@ fn open_events(args: &[String], map_path: &str, wrap: &dyn Fn(Box<dyn events::Ev
     }
 }
 
+/// `--strings DIR` y `--lang CODIGO`: carga los textos por idioma.
+#[cfg(feature = "i18n")]
+fn open_i18n(args: &[String]) -> Option<i18n::I18n> {
+    let dir = opt(args, "--strings")?;
+    let i = i18n::I18n::new();
+    match i.load_dir(&dir) {
+        Ok(langs) => println!("textos: {} idiomas en {dir}: {}", langs.len(), langs.join(", ")),
+        Err(e) => {
+            println!("AVISO: --strings {dir}: {e}");
+            return None;
+        }
+    }
+    if let Some(l) = opt(args, "--lang") {
+        if let Err(e) = i.set_language(&l) {
+            println!("AVISO: --lang {l}: {e}");
+        }
+    }
+    Some(i)
+}
+
 fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<&str>) -> Result<Session, String> {
     let src = std::fs::read_to_string(map_path).map_err(|e| format!("{map_path}: {e}"))?;
     let world = world::World::parse(&src).map_err(|e| format!("{map_path}: {e}"))?;
@@ -265,8 +301,10 @@ fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<
     println!("{} luces dinámicas, bloom {}", lights.len(), if opts.post.bloom { "on" } else { "off" });
     // las entidades `custom camera` (posiciones de cámara reutilizables) las lee `app::cam_glue`, no el render
     let cam_ents: Vec<String> = world::camera_zone::camera_points(&world).into_iter().map(|c| format!("{}: tipo custom `camera`", c.name)).collect();
-    for w in map.warnings.iter().filter(|w| !cam_ents.iter().any(|c| w.starts_with(c.as_str()))) {
-        println!("AVISO: {w}");
+    // las entidades `custom npc` las lee `app::fx_glue` (navegación), no el render
+    let npc_ents: Vec<String> = world.entities.iter().filter(|e| matches!(&e.kind, world::Kind::Custom { tag } if tag == "npc")).map(|e| format!("{}: tipo custom `npc`", e.name)).collect();
+    for w in map.warnings.iter().filter(|w| !cam_ents.iter().chain(npc_ents.iter()).any(|c| w.starts_with(c.as_str()))) {
+        println!("AVISO: {}{w}", if w.starts_with("opciones:") { "" } else { "opciones: " });
     }
     let cp: Vec<collide::Vec3> = map.col_positions.iter().map(|v| collide::Vec3::new(v[0], v[1], v[2])).collect();
     let statics = collide::TriMesh::new(&cp, &map.col_indices);
@@ -357,8 +395,63 @@ fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<
         d.lugar = Some(Vec3::new(m.0[12], 0.0, m.0[14]));
     }
     let env = map.env;
+    #[allow(unused_mut)]
+    let mut fx = app::fx_glue::Fx::new(&world);
+    #[cfg(feature = "particles")]
+    if let Some(p) = opt(&cfg.args, "--particles") {
+        match app::fx_glue::ParticlesState::load(&p, 1) {
+            Ok(mut st) => {
+                for (ent, eff, pos) in app::fx_glue::particle_emitters(&world) {
+                    if let Err(e) = st.launch(&eff, pos) {
+                        println!("AVISO: emisor {ent}: {e}");
+                    }
+                }
+                fx.particles = Some(st);
+            }
+            Err(e) => println!("AVISO: --particles {e}"),
+        }
+    }
+    #[cfg(not(feature = "particles"))]
+    if opt(&cfg.args, "--particles").is_some() {
+        println!("AVISO: --particles necesita compilar con --features particles; se ignora");
+    }
+    #[cfg(feature = "nav")]
+    let (mut npc_model, mut nav_debug) = (None, Vec::new());
+    #[cfg(feature = "nav")]
+    if cfg.args.iter().any(|a| a == "--nav" || a == "--nav-debug") {
+        match app::fx_glue::NavState::new(&world) {
+            Ok(n) => {
+                println!("navegación: {}x{} celdas, {} navegables, {} NPC", n.grid.width(), n.grid.height_cells(), n.grid.walkable_count(), n.npcs.len());
+                if !n.npcs.is_empty() {
+                    let b = MeshBuilder::cylinder(0.35, 1.5, 14, 1.0);
+                    if let Ok(strip) = b.to_strip() {
+                        npc_model = Some(r.upload_mesh(&mut assets, b.verts, &strip, &ProcMaterial { color: [0.25, 0.45, 0.95, 1.0], ..Default::default() }));
+                    }
+                }
+                if cfg.args.iter().any(|a| a == "--nav-debug") {
+                    nav_debug = r.upload_debug(&n.debug_draw(), 0.05);
+                }
+                fx.nav = Some(n);
+            }
+            Err(e) => println!("AVISO: navegación: {e}"),
+        }
+    }
+    #[cfg(not(feature = "nav"))]
+    if cfg.args.iter().any(|a| a == "--nav" || a == "--nav-debug") {
+        println!("AVISO: --nav necesita compilar con --features nav; se ignora");
+    }
+    let fx = std::rc::Rc::new(std::cell::RefCell::new(fx));
+    let fx_link: app::fx_glue::FxLink = std::rc::Rc::new(std::cell::RefCell::new(fx.clone()));
     let cam_link: app::cam_glue::CamLink = std::rc::Rc::new(std::cell::RefCell::new(game.cam.clone()));
-    Ok(Session { next: None, cam_link, map_path: map_path.to_string(), companion, fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, overlay: Overlay::new(), overlay_on: cfg.args.iter().any(|x| x == "--overlay"), fps: 0.0, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0,
+    Ok(Session { next: None, cam_link, fx, fx_link, controls_dirty: false,
+        #[cfg(feature = "nav")]
+        npc_model,
+        #[cfg(feature = "nav")]
+        nav_debug,
+        #[cfg(all(feature = "settings", feature = "events"))]
+        opts: None,
+        #[cfg(feature = "i18n")]
+        i18n: None, map_path: map_path.to_string(), companion, fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, overlay: Overlay::new(), overlay_on: cfg.args.iter().any(|x| x == "--overlay"), fps: 0.0, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0,
         #[cfg(feature = "events")]
         ev: None,
         #[cfg(feature = "events")]
@@ -389,6 +482,22 @@ impl Session {
         // comandos de cámara (`camera`, `camera_zone`, `camera_wait`...) por fuera del de audio
         let link = self.cam_link.clone();
         let wrap = move |h: Box<dyn events::EventHost>| -> Box<dyn events::EventHost> { Box::new(app::cam_glue::CameraHost::new(wrap(h), link.clone())) };
+        // partículas, NPC, parámetros de animación (`npc_goto`, `particles`, `anim_param`)
+        let fxl = self.fx_link.clone();
+        let wrap = move |h: Box<dyn events::EventHost>| -> Box<dyn events::EventHost> { Box::new(app::fx_glue::FxHost::new(wrap(h), fxl.clone())) };
+        // textos por clave y `lang`, por fuera de todo lo demás
+        #[cfg(feature = "i18n")]
+        let wrap = {
+            let i = open_i18n(args);
+            let fxl2 = self.fx_link.clone();
+            self.i18n = i.clone();
+            move |h: Box<dyn events::EventHost>| -> Box<dyn events::EventHost> {
+                match &i {
+                    Some(i) => Box::new(app::fx_glue::I18nHost { inner: wrap(h), i18n: i.clone(), link: fxl2.clone() }),
+                    None => wrap(h),
+                }
+            }
+        };
         (self.ev, self.gui) = open_events(args, &self.map_path, &wrap);
         if let Some(g) = &mut self.ev {
             g.register_camera(self.game.cam.borrow().rig.clone());
@@ -399,6 +508,74 @@ impl Session {
         if opt(args, "--events").is_some() {
             println!("AVISO: --events necesita compilar con --features events; se ignora");
         }
+    }
+    /// Abre las opciones (`--settings`) y aplica volumen, idioma y controles guardados. Necesita la interfaz.
+    #[cfg(all(feature = "settings", feature = "events"))]
+    fn init_settings(&mut self, args: &[String]) {
+        let Some(p) = opt(args, "--settings") else { return };
+        #[cfg(feature = "i18n")]
+        let langs: Vec<String> = self.i18n.as_ref().map(|i| i.languages()).unwrap_or_default();
+        #[cfg(not(feature = "i18n"))]
+        let langs: Vec<String> = Vec::new();
+        let langs: Vec<&str> = langs.iter().map(|s| s.as_str()).collect();
+        let (o, warns) = app::options_glue::OptionsGlue::load(&p, &langs);
+        for w in warns {
+            println!("AVISO: {w}");
+        }
+        if self.gui.is_none() {
+            self.gui = Some(app::ui_glue::UiGlue::new(args).0);
+        }
+        // `--lang` manda sobre el idioma guardado en el arranque
+        let all: Vec<String> = o.settings.borrow().schema().defs().iter().map(|d| d.key.clone()).filter(|k| !(k == "game.language" && opt(args, "--lang").is_some())).collect();
+        self.opts = Some(o);
+        self.apply_settings(&all);
+        self.controls_dirty = true;
+    }
+    #[cfg(not(all(feature = "settings", feature = "events")))]
+    fn init_settings(&mut self, args: &[String]) {
+        if opt(args, "--settings").is_some() {
+            println!("AVISO: --settings necesita compilar con --features settings; se ignora");
+        }
+    }
+    /// Aplica las opciones cuyas claves cambiaron.
+    #[cfg(all(feature = "settings", feature = "events"))]
+    #[allow(unused_variables)]
+    fn apply_settings(&mut self, keys: &[String]) {
+        let Some(o) = &self.opts else { return };
+        for k in keys {
+            if k == "controls" {
+                self.controls_dirty = true;
+            } else if let Some(bus) = k.strip_prefix("audio.") {
+                let v = o.settings.borrow().volume(bus);
+                #[cfg(feature = "audio")]
+                if let Some(a) = &self.audio {
+                    a.engine.borrow_mut().set_bus_volume(bus, v);
+                }
+            } else if k == "game.language" {
+                #[cfg(feature = "i18n")]
+                if let Some(i) = &self.i18n {
+                    let l = o.settings.borrow().text("game.language").to_string();
+                    if !l.is_empty() {
+                        if let Err(e) = i.set_language(&l) {
+                            println!("AVISO: idioma '{l}': {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// F10: abre o cierra la pantalla de opciones.
+    fn toggle_options(&mut self) {
+        #[cfg(all(feature = "settings", feature = "events"))]
+        if let Some(o) = &mut self.opts {
+            o.toggle();
+        }
+    }
+    fn options_open(&self) -> bool {
+        #[cfg(all(feature = "settings", feature = "events"))]
+        return self.opts.as_ref().is_some_and(|o| o.is_open());
+        #[cfg(not(all(feature = "settings", feature = "events")))]
+        false
     }
     /// Abre el audio (`--audio-*`, `--music`, `--sfx`) en la primera sesión y le da los emisores del mapa.
     #[cfg(feature = "audio")]
@@ -442,6 +619,19 @@ impl Session {
         let mut v = self.map.render_instances();
         if let Some(d) = &self.companion {
             v.push(Instance { model: &d.model, xf: None });
+        }
+        #[cfg(feature = "nav")]
+        {
+            if let (Some(m), Some(n)) = (&self.npc_model, self.fx.borrow().nav.as_ref()) {
+                for npc in &n.npcs {
+                    if let Some(p) = n.npc_pos(&npc.name) {
+                        v.push(Instance { model: m, xf: Some(Mat4::from_translation(Vec3::from(p)) * Mat4::from_rotation_y(npc.yaw)) });
+                    }
+                }
+            }
+            for m in &self.nav_debug {
+                v.push(Instance { model: m, xf: Some(Mat4::IDENTITY) });
+            }
         }
         if !self.game.free && !self.game.hide_player() {
             match &self.hero {
@@ -488,6 +678,10 @@ impl Session {
             d.pose(r);
         }
         self.map.animate(r, self.t);
+        #[cfg(feature = "particles")]
+        if let Some(p) = &self.fx.borrow().particles {
+            r.set_particles(p.render_batches());
+        }
     }
     fn extras(&self) -> Extras<'_> {
         self.extras_ui(None)
@@ -501,6 +695,10 @@ impl Session {
     fn build_ui(&mut self, (w, h): (u32, u32)) {
         if let Some(g) = &mut self.gui {
             g.build(w, h);
+            #[cfg(feature = "settings")]
+            if let Some(o) = &mut self.opts {
+                o.draw(&mut g.ui);
+            }
         }
     }
     #[cfg(not(feature = "events"))]
@@ -577,6 +775,7 @@ impl Session {
                 self.overlay_on ^= true;
                 println!("inspector: {}", self.overlay_on);
             }
+            "f10" => self.toggle_options(),
             "f7" => {
                 self.game.toggle_free();
                 println!("cámara libre: {}", self.game.free);
@@ -598,6 +797,16 @@ impl Session {
         let blocked = {
             let _ = ui_in;
             false
+        };
+        // opciones del jugador: la pantalla abierta bloquea el juego y los cambios se aplican en el acto
+        #[cfg(all(feature = "settings", feature = "events"))]
+        let blocked = {
+            let acts = self.gui.as_ref().map(|g| g.last_actions.clone()).unwrap_or_default();
+            let changed = self.opts.as_mut().map(|o| o.update(ui_in, &acts, dt)).unwrap_or_default();
+            if !changed.is_empty() {
+                self.apply_settings(&changed);
+            }
+            blocked || self.options_open()
         };
         // el flanco se sigue la tecla aunque la interfaz esté activa: cerrar un diálogo con la acción no la dispara de nuevo
         let pressed = self.interact_edge.pressed(inp.interact) && !blocked;
@@ -649,6 +858,13 @@ impl Session {
         if let Some(a) = &mut self.audio {
             let c = self.game.camera();
             a.update(dt, c.eye.to_array(), c.target.to_array());
+        }
+        {
+            let mut fx = self.fx.borrow_mut();
+            fx.update(dt);
+            for e in fx.take_errors() {
+                println!("[fx] {e}");
+            }
         }
         self.t += dt;
         self.frame += 1;
@@ -776,6 +992,17 @@ fn maybe_switch(s: &mut Session, r: &mut Renderer, cfg: &Cfg) {
                     n
                 };
                 let mut n = n;
+                #[cfg(all(feature = "settings", feature = "events"))]
+                {
+                    n.opts = s.opts.take();
+                }
+                #[cfg(feature = "i18n")]
+                {
+                    n.i18n = s.i18n.take();
+                }
+                // los comandos de efectos, NPC y animación siguen apuntando al mapa nuevo
+                n.fx_link = s.fx_link.clone();
+                *n.fx_link.borrow_mut() = n.fx.clone();
                 // el anfitrión de eventos (y el guardado) siguen apuntando a la cámara del mapa nuevo
                 n.cam_link = s.cam_link.clone();
                 *n.cam_link.borrow_mut() = n.game.cam.clone();
@@ -858,6 +1085,7 @@ fn headless(cfg: Cfg) {
     let mut s = make_session(&mut r, &cfg, &cfg.map, None).unwrap_or_else(|e| panic!("{e}"));
     s.init_audio(&cfg.args, true);
     s.init_events(&cfg.args);
+    s.init_settings(&cfg.args);
     if let Some(dir) = opt(&cfg.args, "--record") {
         record(&mut s, &r, &cfg, &dir);
         return;
@@ -945,6 +1173,7 @@ impl State {
         let mut s = make_session(&mut r, cfg, &cfg.map, None)?;
         s.init_audio(&cfg.args, false);
         s.init_events(&cfg.args);
+    s.init_settings(&cfg.args);
         let mut st = State { window, surface, cfg_surf, presenter, r, s, inp: input::Input::new(), last: Instant::now(), fps_t: Instant::now(), fps_n: 0, grabbed: false };
         if cfg.frames.is_none() && cfg.screenshot.is_none() {
             st.grab(true);
@@ -995,6 +1224,12 @@ impl State {
             cfg.script.held(t)
         };
         self.s.step(dt, inp, ui_in_script.as_ref().unwrap_or(&self.inp));
+        if std::mem::take(&mut self.s.controls_dirty) {
+            #[cfg(all(feature = "settings", feature = "events"))]
+            if let Some(o) = &self.s.opts {
+                o.apply_controls(&mut self.inp.bindings);
+            }
+        }
         maybe_switch(&mut self.s, &mut self.r, cfg);
         let (w, h) = (self.cfg_surf.width, self.cfg_surf.height);
         self.r.anim_time.set(self.s.t);
@@ -1053,7 +1288,17 @@ impl ApplicationHandler for App {
                 let down = event.state == ElementState::Pressed;
                 let PhysicalKey::Code(code) = event.physical_key else { return };
                 match code {
-                    KeyCode::Escape if down => el.exit(),
+                    KeyCode::Escape if down && !st.s.options_open() => el.exit(),
+                    KeyCode::Escape => st.inp.set_key(input::Key::Escape, down),
+                    KeyCode::F10 if down && !event.repeat => st.s.toggle_options(),
+                    KeyCode::KeyQ => st.inp.set_key(input::Key::Q, down),
+                    KeyCode::KeyR => st.inp.set_key(input::Key::R, down),
+                    KeyCode::KeyF => st.inp.set_key(input::Key::F, down),
+                    KeyCode::KeyC => st.inp.set_key(input::Key::C, down),
+                    KeyCode::KeyV => st.inp.set_key(input::Key::V, down),
+                    KeyCode::KeyZ => st.inp.set_key(input::Key::Z, down),
+                    KeyCode::Tab => st.inp.set_key(input::Key::Tab, down),
+                    KeyCode::ControlLeft | KeyCode::ControlRight => st.inp.set_key(input::Key::Ctrl, down),
                     KeyCode::KeyW => st.inp.set_key(input::Key::W, down),
                     KeyCode::KeyA => st.inp.set_key(input::Key::A, down),
                     KeyCode::KeyS => st.inp.set_key(input::Key::S, down),

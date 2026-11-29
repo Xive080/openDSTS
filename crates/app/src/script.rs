@@ -2,7 +2,7 @@
 //!
 //! * `w@0-2`: mantener la tecla (`w a s d e space up down enter x`; `enter`/`x` solo afectan a la interfaz; `e` es la acción de interactuar) entre los segundos 0 y 2.
 //! * `yaw@1=90`, `pitch@1=-10`: girar la cámara esos grados en el segundo 1 (un solo golpe).
-//! * `f1@3`, `f2@3`, `f3@3` (inspector), `f7@3` (cámara libre): pulsar la tecla de función en el segundo 3.
+//! * `f1@3`, `f2@3`, `f3@3` (inspector), `f7@3` (cámara libre), `f10@3` (pantalla de opciones, con `--settings`): pulsar la tecla de función en el segundo 3.
 
 use crate::game::Input;
 
@@ -32,7 +32,7 @@ impl Script {
                     let (t, v) = (num(t)?, num(v)?.to_radians());
                     out.push(if key == "yaw" { Event::Look { t, dyaw: v, dpitch: 0.0 } } else { Event::Look { t, dyaw: 0.0, dpitch: v } });
                 }
-                "f1" | "f2" | "f3" | "f7" => out.push(Event::Press { key, t: num(rest)? }),
+                "f1" | "f2" | "f3" | "f7" | "f10" => out.push(Event::Press { key, t: num(rest)? }),
                 "w" | "a" | "s" | "d" | "e" | "space" | "up" | "down" | "enter" | "x" => {
                     let (a, b) = rest.split_once('-').ok_or(format!("`{cmd}`: use {key}@inicio-fin"))?;
                     let (t0, t1) = (num(a)?, num(b)?);
