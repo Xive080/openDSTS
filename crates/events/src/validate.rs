@@ -135,7 +135,15 @@ pub fn validate(sc: &Script, opts: &ValidateOpts) -> Vec<Issue> {
                         push(true, l, format!("objeto desconocido: {item}"));
                     }
                 }
-                Cmd::Game { name, .. } => {
+                Cmd::Game { name, args } => {
+                    // los comandos de cámara tienen gramática propia (crate::camera_cmds)
+                    let a: Vec<String> = args.iter().map(|t| t.text.clone()).collect();
+                    if let Err(m) = crate::camera_cmds::parse_camera(name, &a) {
+                        push(true, l, m);
+                    }
+                    if crate::camera_cmds::is_camera_command(name) {
+                        continue;
+                    }
                     if opts.commands.as_ref().is_some_and(|s| !s.contains(name)) {
                         push(true, l, format!("comando desconocido para este anfitrión: {name}"));
                     }

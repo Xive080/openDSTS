@@ -4,6 +4,7 @@
 //! (`name`, `camera`, `sky`, `fog`, `sun`, `ambient`); y bloques
 //! `entity NOMBRE TIPO [args]` cuyas líneas siguientes van sangradas.
 //! `to_string()` produce la forma canónica (los comentarios no se conservan).
+pub mod camera_zone;
 pub mod math;
 
 use math::{Mat4, Quat, Vec3};
@@ -546,7 +547,11 @@ impl fmt::Display for World {
                 Kind::Trigger { half, event } => {
                     s.push_str("  half");
                     put3(&mut s, *half);
-                    let _ = writeln!(s, "\n  event {event}");
+                    s.push('\n');
+                    // un trigger sin evento (p. ej. solo zona de cámara) no escribe la línea: `event` vacío no se reparsea
+                    if !event.is_empty() {
+                        let _ = writeln!(s, "  event {event}");
+                    }
                 }
                 _ => {}
             }

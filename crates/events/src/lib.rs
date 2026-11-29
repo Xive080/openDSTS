@@ -24,6 +24,7 @@
 //! reenvía al anfitrión.
 //!
 //! Solo usa `std` y el crate `state`.
+pub mod camera_cmds;
 pub mod cond;
 pub mod edit;
 pub mod host;
