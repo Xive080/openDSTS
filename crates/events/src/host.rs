@@ -23,6 +23,11 @@ pub trait EventHost {
     fn choice(&mut self, id: u64, prompt: &str, options: &[String]) -> Reply;
     /// Comando propio del juego (`play`, `camera`...).
     fn command(&mut self, id: u64, name: &str, args: &[String]) -> Reply;
+    /// Respuestas diferidas listas desde la última ronda (un anfitrión con interfaz las acumula cuando el jugador
+    /// confirma). `drive` las entrega al ejecutor antes de avanzar. Por defecto no hay ninguna.
+    fn poll_answers(&mut self) -> Vec<(u64, Answer)> {
+        Vec::new()
+    }
     fn begin(&mut self, _event: &str) {}
     fn end(&mut self, _event: &str) {}
     fn failed(&mut self, _event: &str, _line: usize, _msg: &str) {}
@@ -33,6 +38,10 @@ pub trait EventHost {
 /// anfitrión no deja de responder (más de 256 rondas).
 pub fn drive(runner: &mut Runner, script: &Script, ctx: &mut Ctx, host: &mut dyn EventHost, dt: f64) -> Result<(), String> {
     let mut dt = dt;
+    for (id, a) in host.poll_answers() {
+        // Una respuesta caducada (el evento se abortó o se recargó el guion) se descarta sin más.
+        let _ = runner.answer(script, id, a);
+    }
     for _ in 0..256 {
         let reqs = runner.tick(dt, script, ctx);
         dt = 0.0;

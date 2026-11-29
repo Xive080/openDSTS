@@ -279,3 +279,78 @@ fn errores_con_linea_en_parser_y_validador() {
     assert_eq!(issues.iter().filter(|i| i.error).map(|i| i.line).collect::<Vec<_>>(), [3, 4]);
     assert!(issues[0].to_string().contains("línea 3"));
 }
+
+const TIENDA: &str = r#"
+define var oro 0
+event comprar
+  when trigger mostrador
+  take moneda 3 else sin_fondos
+  give pan 1
+  say "Tendero" "Gracias"
+  end
+  label sin_fondos
+  say "Tendero" "No te alcanza"
+event sin_etiqueta
+  when trigger otro
+  take moneda 1 else fallo_global
+  say "ok"
+event fallo_global
+  say "Global"
+"#;
+
+#[test]
+fn take_else_salta_sin_quitar_nada() {
+    let (sc, mut st, mut inv) = setup(TIENDA);
+    assert!(!has_errors(&validate(&sc, &ValidateOpts::default())), "{:?}", validate(&sc, &ValidateOpts::default()));
+    let mut r = Runner::new();
+    let mut h = TestHost::new();
+    inv.add("moneda", 2).unwrap();
+    r.fire(&sc, WhenKind::Trigger, "mostrador", &st, &inv);
+    drive(&mut r, &sc, &mut Ctx { store: &mut st, inv: &mut inv }, &mut h, 0.016).unwrap();
+    assert!(h.log.contains(&"say Tendero: No te alcanza".to_string()), "{:?}", h.log);
+    assert_eq!((inv.count("moneda"), inv.count("pan")), (2, 0));
+    // con fondos: quita y sigue
+    h.log.clear();
+    inv.add("moneda", 1).unwrap();
+    r.fire(&sc, WhenKind::Trigger, "mostrador", &st, &inv);
+    drive(&mut r, &sc, &mut Ctx { store: &mut st, inv: &mut inv }, &mut h, 0.016).unwrap();
+    assert!(h.log.contains(&"say Tendero: Gracias".to_string()), "{:?}", h.log);
+    assert_eq!((inv.count("moneda"), inv.count("pan")), (0, 1));
+    // el destino puede ser un evento
+    h.log.clear();
+    r.fire(&sc, WhenKind::Trigger, "otro", &st, &inv);
+    drive(&mut r, &sc, &mut Ctx { store: &mut st, inv: &mut inv }, &mut h, 0.016).unwrap();
+    assert!(h.log.contains(&"say : Global".to_string()) || h.log.iter().any(|l| l.contains("Global")), "{:?}", h.log);
+}
+
+#[test]
+fn validador_detecta_take_else_roto() {
+    let sc = Script::parse("event a\n when trigger t\n take x 1 else nada\n").unwrap();
+    let v = validate(&sc, &ValidateOpts::default());
+    assert!(v.iter().any(|i| i.error && i.msg.contains("nada")), "{v:?}");
+    let sc = Script::parse("event a\n when trigger t\n take x 1 else l\n label l\n say \"s\"\n").unwrap();
+    assert!(!has_errors(&validate(&sc, &ValidateOpts::default())));
+}
+
+/// Un anfitrión con interfaz responde más tarde por `poll_answers`: `drive` las entrega antes de avanzar.
+#[test]
+fn drive_entrega_las_respuestas_diferidas_del_anfitrion() {
+    struct Diferido(Vec<(u64, Answer)>, Vec<u64>);
+    impl EventHost for Diferido {
+        fn say(&mut self, id: u64, _: &str, _: &str) -> Reply { self.1.push(id); Reply::Later }
+        fn choice(&mut self, _: u64, _: &str, _: &[String]) -> Reply { Reply::Later }
+        fn command(&mut self, _: u64, _: &str, _: &[String]) -> Reply { Reply::Done }
+        fn poll_answers(&mut self) -> Vec<(u64, Answer)> { std::mem::take(&mut self.0) }
+    }
+    let (sc, mut st, mut inv) = setup("define var n 0\nevent e\n  say \"x\"\n  add var n 1\n");
+    let mut r = Runner::new();
+    r.start("e");
+    let mut h = Diferido(vec![], vec![]);
+    drive(&mut r, &sc, &mut Ctx { store: &mut st, inv: &mut inv }, &mut h, 0.0).unwrap();
+    assert_eq!(st.get_int("n"), Some(0));
+    h.0.push((h.1[0], Answer::Done));
+    h.0.push((9999, Answer::Done)); // caducada: se descarta sin error
+    drive(&mut r, &sc, &mut Ctx { store: &mut st, inv: &mut inv }, &mut h, 0.0).unwrap();
+    assert_eq!(st.get_int("n"), Some(1));
+    assert!(r.is_idle());
+}

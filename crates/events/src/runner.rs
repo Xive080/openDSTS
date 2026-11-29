@@ -128,6 +128,11 @@ impl Runner {
     pub fn react(&mut self, script: &Script, store: &mut Store, inv: &mut Inventory) -> usize {
         let mut keys: Vec<String> = store.drain_changes().into_iter().map(|c| c.key).collect();
         keys.extend(inv.drain_changes().into_iter().map(|c| format!("item.{}", c.id)));
+        self.react_keys(script, &keys, store, inv)
+    }
+    /// Como `react` pero con las claves ya extraídas (el llamante vació antes las colas de cambios, p. ej. para
+    /// avisar a la interfaz): dispara `when change` por cada clave (`item.ID` para el inventario).
+    pub fn react_keys(&mut self, script: &Script, keys: &[String], store: &Store, inv: &Inventory) -> usize {
         keys.iter().map(|k| self.fire(script, WhenKind::Change, k, store, inv).len()).sum()
     }
 
@@ -162,6 +167,19 @@ impl Runner {
             f.pc += 1;
         }
     }
+    /// Salta a una etiqueta del evento actual o, si no existe, al inicio de un evento.
+    fn jump(&mut self, script: &Script, ev: &Event, target: &str, what: &str) -> Result<(), String> {
+        let f = self.stack.last_mut().ok_or("no hay evento en curso")?;
+        if let Some(&p) = ev.labels.get(target) {
+            f.pc = p;
+        } else if script.event(target).is_some() {
+            f.event = target.to_string();
+            f.pc = 0;
+        } else {
+            return Err(format!("{what} a '{target}': ni etiqueta ni evento"));
+        }
+        Ok(())
+    }
     fn new_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id - 1
@@ -178,7 +196,7 @@ impl Runner {
             (Pending::Choice(_), Answer::Choice(i)) => {
                 let Some(Cmd::Choice { options, .. }) = self.instr(script).map(|x| &x.cmd) else { return Err("el guion ya no coincide con el estado".into()) };
                 let (_, label) = options.get(i).ok_or_else(|| format!("opción {i} fuera de rango ({} opciones)", options.len()))?;
-                let f = self.stack.last_mut().unwrap();
+                let f = self.stack.last_mut().ok_or("no hay evento en curso")?;
                 let pc = script.event(&f.event).and_then(|e| e.labels.get(label)).copied().ok_or_else(|| format!("etiqueta inexistente: {label}"))?;
                 f.pc = pc;
                 self.pending = Pending::None;
@@ -186,7 +204,7 @@ impl Runner {
             }
             (Pending::Choice(_), Answer::Done) => return Err("una elección necesita Answer::Choice".into()),
             (_, Answer::Choice(_)) => return Err("solo las elecciones admiten Answer::Choice".into()),
-            _ => unreachable!(),
+            _ => return Err("respuesta no válida para la solicitud pendiente".into()),
         }
         self.pending = Pending::None;
         self.advance();
@@ -237,7 +255,10 @@ impl Runner {
                 steps = 0;
                 continue;
             }
-            let f = self.stack.last().unwrap();
+            let Some(f) = self.stack.last() else {
+                self.fail(&mut out, 0, "pila de ejecución vacía".into());
+                continue;
+            };
             let Some(ev) = self.event(script, f) else {
                 let m = format!("evento inexistente: {}", f.event);
                 self.fail(&mut out, 0, m);
@@ -304,21 +325,16 @@ impl Runner {
                 ctx.inv.add(item, *n).map_err(|e| e.to_string())?;
                 self.advance();
             }
-            Cmd::Take { item, n } => {
-                ctx.inv.remove(item, *n);
-                self.advance();
-            }
+            Cmd::Take { item, n, otherwise } => match otherwise {
+                Some(target) if !ctx.inv.has(item, *n) => self.jump(script, ev, target, "take ... else")?,
+                _ => {
+                    ctx.inv.remove(item, *n);
+                    self.advance();
+                }
+            },
             Cmd::Goto { target, cond } => {
                 if truth(cond, ctx) {
-                    let f = self.stack.last_mut().unwrap();
-                    if let Some(&p) = ev.labels.get(target) {
-                        f.pc = p;
-                    } else if script.event(target).is_some() {
-                        f.event = target.clone();
-                        f.pc = 0;
-                    } else {
-                        return Err(format!("goto a '{target}': ni etiqueta ni evento"));
-                    }
+                    self.jump(script, ev, target, "goto")?;
                 } else {
                     self.advance();
                 }

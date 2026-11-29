@@ -11,13 +11,14 @@
 //!   label entrar
 //!   set flag intro_hecha true
 //!   give llave 1
+//!   take llave 1 else sin_llave        # si no hay llave, salta a la etiqueta sin_llave
 //!   goto otro_evento if item llave >= 1   # etiqueta del evento o evento
 //!   label salir
 //!   end
 //! ```
 //!
 //! Comandos: `say [QUIEN] TEXTO`, `choice PROMPT texto=etiqueta ...`, `set CLAVE VALOR`,
-//! `add CLAVE VALOR`, `give OBJ [N]`, `take OBJ [N]`, `wait SEGUNDOS`, `label X`,
+//! `add CLAVE VALOR`, `give OBJ [N]`, `take OBJ [N] [else DESTINO]` (sin unidades suficientes no quita nada y salta a DESTINO, etiqueta o evento), `wait SEGUNDOS`, `label X`,
 //! `goto X [if COND]`, `call EVENTO [if COND]`, `end [if COND]`. Cualquier otra palabra
 //! es un comando del juego (`play`, `camera`, `spawn`...) que el motor solo reenvía al
 //! anfitrión. Un evento acaba donde empieza el siguiente. La sangría no importa;
@@ -85,7 +86,8 @@ pub enum Cmd {
     Set { key: String, val: Operand },
     Add { key: String, val: Operand },
     Give { item: String, n: i64 },
-    Take { item: String, n: i64 },
+    /// `otherwise`: etiqueta o evento al que saltar si no hay `n` unidades (no se quita nada); sin él, un fallo se ignora.
+    Take { item: String, n: i64, otherwise: Option<String> },
     Wait(f64),
     /// `target`: etiqueta del evento o, si no existe, evento.
     Goto { target: String, cond: Option<Cond> },
@@ -285,7 +287,7 @@ fn parse_cmd(t: &[Tok], ln: usize) -> Result<Cmd, ScriptError> {
             while i < t.len() {
                 let k = &t[i];
                 if !k.quoted && !k.text.starts_with('=') && k.text.contains('=') {
-                    let (a, b) = k.text.split_once('=').unwrap();
+                    let (a, b) = k.text.split_once('=').ok_or_else(|| err(format!("opción no válida {:?}", k.text)))?;
                     if b.is_empty() {
                         return Err(err(format!("opción sin etiqueta: {}", k.text)));
                     }
@@ -323,12 +325,26 @@ fn parse_cmd(t: &[Tok], ln: usize) -> Result<Cmd, ScriptError> {
                 Some(x) if valid_name(&x.text) => x.text.clone(),
                 _ => return Err(err(format!("uso: {w} OBJETO [N]"))),
             };
-            let n = match t.get(2) {
+            let is_else = |x: &Tok| !x.quoted && x.text == "else";
+            let mut p = 2;
+            let n = match t.get(p) {
                 None => 1,
-                Some(x) => x.text.parse::<i64>().ok().filter(|n| *n >= 0 && !x.quoted).ok_or_else(|| err(format!("cantidad no válida: {:?}", x.text)))?,
+                Some(x) if is_else(x) => 1,
+                Some(x) => {
+                    p += 1;
+                    x.text.parse::<i64>().ok().filter(|n| *n >= 0 && !x.quoted).ok_or_else(|| err(format!("cantidad no válida: {:?}", x.text)))?
+                }
             };
-            no_more(t, 3, ln)?;
-            if w == "give" { Cmd::Give { item, n } } else { Cmd::Take { item, n } }
+            let mut otherwise = None;
+            if t.get(p).is_some_and(is_else) {
+                if w == "give" {
+                    return Err(err("'else' solo vale en 'take'".into()));
+                }
+                otherwise = Some(name_arg(&t[p + 1..], ln, "destino del 'else'")?);
+                p = t.len();
+            }
+            no_more(t, p, ln)?;
+            if w == "give" { Cmd::Give { item, n } } else { Cmd::Take { item, n, otherwise } }
         }
         "wait" => {
             let s = match t.get(1) {
@@ -385,7 +401,8 @@ impl fmt::Display for Cmd {
             Cmd::Set { key, val } => write!(f, "set {} {val}", key_words(key)),
             Cmd::Add { key, val } => write!(f, "add {} {val}", key_words(key)),
             Cmd::Give { item, n } => write!(f, "give {item} {n}"),
-            Cmd::Take { item, n } => write!(f, "take {item} {n}"),
+            Cmd::Take { item, n, otherwise: None } => write!(f, "take {item} {n}"),
+            Cmd::Take { item, n, otherwise: Some(l) } => write!(f, "take {item} {n} else {l}"),
             Cmd::Wait(s) => write!(f, "wait {s:?}"),
             Cmd::Goto { target, cond } => {
                 write!(f, "goto {target}")?;
@@ -455,6 +472,8 @@ event bienvenida
   add oro 5
   give llave
   take llave 0
+  take llave 2 else salir
+  take llave else salir
   play musica "sonido 1" 3
   wait 0.5
   goto otro if flag intro_hecha y (oro > 3 o no flag x)
@@ -474,7 +493,9 @@ event otro
         assert_eq!(e.guards.len(), 2);
         assert_eq!(e.labels["entrar"], 3);
         assert!(matches!(&e.body[2].cmd, Cmd::Choice { options, .. } if options[1] == ("No, gracias".to_string(), "salir".to_string())));
-        assert!(matches!(&e.body[8].cmd, Cmd::Game { name, args } if name == "play" && args.len() == 3 && args[1].quoted));
+        assert!(matches!(&e.body[8].cmd, Cmd::Take { n: 2, otherwise: Some(l), .. } if l == "salir"));
+        assert!(matches!(&e.body[9].cmd, Cmd::Take { n: 1, otherwise: Some(_), .. }));
+        assert!(matches!(&e.body[10].cmd, Cmd::Game { name, args } if name == "play" && args.len() == 3 && args[1].quoted));
     }
     #[test]
     fn ida_y_vuelta_canonica() {
@@ -488,6 +509,7 @@ event otro
         assert_eq!(s1.defines.iter().map(|d| (&d.key, &d.value)).collect::<Vec<_>>(), s2.defines.iter().map(|d| (&d.key, &d.value)).collect::<Vec<_>>());
         assert_eq!(s2.to_string(), t1);
         assert!(t1.contains("choice \"¿Entrar?\" si=entrar \"No, gracias\"=salir"));
+        assert!(t1.contains("take llave 2 else salir") && t1.contains("take llave 1 else salir"));
         assert!(t1.contains("when enter \"mapa con espacios.dmap\""));
     }
     #[test]
@@ -500,6 +522,10 @@ event otro
         assert_eq!(e("event a\n say \"abierta").line, 2);
         assert_eq!(e("event a\n  wait mucho").line, 2);
         assert_eq!(e("event a\n  give").line, 2);
+        assert_eq!(e("event a\n  take x else").line, 2);
+        assert_eq!(e("event a\n  take x 2 else a b").line, 2);
+        assert_eq!(e("event a\n  give x else a").line, 2);
+        assert_eq!(e("event a\n  take x 2 3").line, 2);
         assert_eq!(e("event a\n  choice \"p\"").line, 2);
         assert_eq!(e("event a\n  choice \"p\" suelto").line, 2);
         assert_eq!(e("event a\n  say \"x\"\n  if flag a").line, 3);

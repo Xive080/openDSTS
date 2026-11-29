@@ -10,7 +10,7 @@
 //! se puede reubicar, se aborta lo en curso y se informa (`compatible == false`).
 use crate::runner::Runner;
 use crate::script::{Cmd, Script};
-use crate::validate::{has_errors, validate, ValidateOpts};
+use crate::validate::{validate, ValidateOpts};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -101,8 +101,7 @@ pub fn reload_if_changed(w: &mut Watcher, script: &mut Script, runner: &mut Runn
         Err(e) => return Reload::Failed(format!("{}: {e}", w.path().display())),
     };
     let issues = validate(&new, opts);
-    if has_errors(&issues) {
-        let first = issues.iter().find(|i| i.error).unwrap();
+    if let Some(first) = issues.iter().find(|i| i.error) {
         return Reload::Failed(format!("{}: {first}", w.path().display()));
     }
     let r = runner.rebase(script, &new);

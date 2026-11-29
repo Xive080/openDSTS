@@ -240,20 +240,28 @@ struct P {
 impl P {
     fn peek_kw(&self, w: &[&str]) -> bool { self.t.get(self.i).is_some_and(|t| is_kw(t, w)) }
     fn or(&mut self) -> Result<Cond, ScriptError> {
-        let mut v = vec![self.and()?];
+        let first = self.and()?;
+        if !self.peek_kw(&["or", "o"]) {
+            return Ok(first);
+        }
+        let mut v = vec![first];
         while self.peek_kw(&["or", "o"]) {
             self.i += 1;
             v.push(self.and()?);
         }
-        Ok(if v.len() == 1 { v.pop().unwrap() } else { Cond::Or(v) })
+        Ok(Cond::Or(v))
     }
     fn and(&mut self) -> Result<Cond, ScriptError> {
-        let mut v = vec![self.not()?];
+        let first = self.not()?;
+        if !self.peek_kw(&["and", "y"]) {
+            return Ok(first);
+        }
+        let mut v = vec![first];
         while self.peek_kw(&["and", "y"]) {
             self.i += 1;
             v.push(self.not()?);
         }
-        Ok(if v.len() == 1 { v.pop().unwrap() } else { Cond::And(v) })
+        Ok(Cond::And(v))
     }
     fn not(&mut self) -> Result<Cond, ScriptError> {
         if self.peek_kw(&["not", "no"]) {

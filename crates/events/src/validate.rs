@@ -45,6 +45,13 @@ impl ValidateOpts {
     }
 }
 
+fn item_of(c: &Cmd) -> &str {
+    match c {
+        Cmd::Give { item, .. } | Cmd::Take { item, .. } => item,
+        _ => "",
+    }
+}
+
 fn is_blocking(c: &Cmd) -> bool { matches!(c, Cmd::Wait(_) | Cmd::Say { .. } | Cmd::Choice { .. }) }
 
 /// Valida un guion. Devuelve errores y avisos ordenados por línea.
@@ -113,6 +120,16 @@ pub fn validate(sc: &Script, opts: &ValidateOpts) -> Vec<Issue> {
                         push(true, l, "add necesita un número".into());
                     }
                 }
+                Cmd::Take { item, otherwise: Some(target), .. } if !e.labels.contains_key(target) => {
+                    if events.contains(target.as_str()) {
+                        referenced.insert(target);
+                    } else {
+                        push(true, l, format!("take ... else a '{target}': no es una etiqueta de este evento ni un evento"));
+                    }
+                    if opts.items.as_ref().is_some_and(|s| !s.contains(item_of(&i.cmd))) {
+                        push(true, l, format!("objeto desconocido: {}", item_of(&i.cmd)));
+                    }
+                }
                 Cmd::Give { item, .. } | Cmd::Take { item, .. } => {
                     if opts.items.as_ref().is_some_and(|s| !s.contains(item)) {
                         push(true, l, format!("objeto desconocido: {item}"));
@@ -153,6 +170,15 @@ fn succ(sc: &Script, idx: &BTreeMap<&str, usize>, n: Node) -> Vec<Node> {
             }
             if cond.is_some() {
                 v.push(next);
+            }
+            v
+        }
+        Cmd::Take { otherwise: Some(target), .. } => {
+            let mut v = vec![next];
+            if let Some(&p) = e.labels.get(target) {
+                v.push((n.0, p));
+            } else if let Some(&ev) = idx.get(target.as_str()) {
+                v.push((ev, 0));
             }
             v
         }
