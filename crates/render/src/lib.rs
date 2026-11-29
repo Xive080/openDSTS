@@ -1184,7 +1184,7 @@ impl Renderer {
                 let stale = {
                     let mut sc = self.shadow_cache.borrow_mut();
                     let sc = sc.as_mut().unwrap();
-                    let fresh = sc.key[c] == Some(key) && !(wind && sc.age[c] >= 16);
+                    let fresh = !no_shadow_cache() && sc.key[c] == Some(key) && !(wind && sc.age[c] >= 16);
                     if fresh {
                         sc.age[c] += 1;
                     } else {
@@ -1477,6 +1477,12 @@ fn draw_run<'a>(pass: &mut wgpu::RenderPass<'a>, dm: &'a DrawMesh, list: bool, l
         pass.set_bind_group(2, &dm.pal_bg, &[]);
         draw_mesh(pass, dm, list, lod, first..first + run.len() as u32, |_, _| true);
     }
+}
+
+/// `DSTS_NO_SHADOW_CACHE=1` apaga la cache de sombras estaticas (para comparar capturas con y sin ella).
+fn no_shadow_cache() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("DSTS_NO_SHADOW_CACHE").is_some())
 }
 
 /// Estado persistente del mapa de sombras entre fotogramas.

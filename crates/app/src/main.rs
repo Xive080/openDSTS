@@ -7,6 +7,7 @@
 //!   y los triggers, y guarda --screenshot (render fuera de pantalla). --window con --screenshot/--frames abre la ventana,
 //!   corre N fotogramas, guarda la captura y sale. Entrada via crate `input` (teclado/raton; mando con la feature `gamepad`).
 //!   --bench N (headless): mide N fotogramas fuera de pantalla.
+//!   --render-all (headless): renderiza cada paso de la simulacion (la captura final ya parte con caches calientes).
 //!   --record DIR --path ruta.txt [--fps 30]: graba un vídeo (PNG numerados) con cámara cinematográfica; cada línea de la ruta es
 //!   `t x y z tx ty tz [fov_grados]` (ojo y objetivo; interpolación Catmull-Rom). Con ffmpeg: -framerate 30 -i DIR/f_%05d.png.
 //!   --script: ver `app::script` (teclas simuladas por tiempo, p. ej. avanzar 2 s).
@@ -395,6 +396,12 @@ impl Session {
         println!("bench GPU mediana {:.2} ms; pasadas medias (ms): sombras {:.2}, escena {:.2}, AO {:.2}, post {:.2}", v[v.len() / 2], ps[0] / n as f32, ps[1] / n as f32, ps[2] / n as f32, ps[3] / n as f32);
         r.gpu_timing.set(false);
     }
+    /// Renderiza un fotograma y lo descarta (calienta caches entre pasos; ver `--render-all`).
+    fn render_discard(&mut self, r: &Renderer, (w, h): (u32, u32)) {
+        r.anim_time.set(self.t);
+        self.prep(r);
+        let _ = r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &self.extras());
+    }
     fn screenshot(&mut self, r: &Renderer, path: &str, (w, h): (u32, u32)) {
         r.anim_time.set(self.t);
         self.prep(r);
@@ -529,6 +536,7 @@ fn headless(cfg: Cfg) {
         return;
     }
     let frames = cfg.frames.unwrap_or(300);
+    let render_all = cfg.args.iter().any(|x| x == "--render-all");
     let dt = 1.0 / 60.0;
     let p0 = s.game.pos();
     println!("inicio: pies en ({:.2}, {:.2}, {:.2})", p0.x, p0.y, p0.z);
@@ -544,6 +552,9 @@ fn headless(cfg: Cfg) {
         }
         s.step(dt, cfg.script.held(t));
         maybe_switch(&mut s, &mut r, &cfg);
+        if render_all {
+            s.render_discard(&r, cfg.size);
+        }
         if f % 30 == 29 {
             let p = s.game.pos();
             println!("t={:.1}s pies=({:.2}, {:.2}, {:.2}) suelo={} h={:.2}", t + dt, p.x, p.y, p.z, if s.game.ctrl.grounded { "sí" } else { "no" }, s.map.ground(p.x, p.z));
