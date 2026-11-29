@@ -10,7 +10,10 @@
 //! * Los nodos `COL_*` (colisión) se omiten al dibujar con [`GltfOptions::default`].
 //! * Ejes: se usa el espacio glTF tal cual (Y arriba, mano derecha, metros), que coincide con la cámara del render
 //!   (`Camera` mira con Y arriba). Equivale a `AxisConvention::identity()`.
-//! * Piel (skin) y animaciones se ignoran: la malla se dibuja en pose de enlace con la matriz de su nodo.
+//! * Piel (skin): las primitivas con `JOINTS_0`/`WEIGHTS_0` (y una piel de <= 256 juntas) se suben como mallas con huesos;
+//!   su nodo no aporta transformación (según la especificación) y se dibujan con `xf: None`, así que la matriz raíz va dentro
+//!   de la paleta. Hay que llamar a [`GltfModel::pose`] (o [`pose_models`]) para escribir la paleta; sin ello se ve la malla en
+//!   espacio de modelo sin raíz. Las mallas sin piel siguen siendo transformaciones rígidas por nodo ([`pose_instances`]).
 
 use crate::vertex::Vertex;
 use crate::{Blend, Idx, Model, Renderer};
@@ -38,6 +41,16 @@ pub struct GltfInstance {
     pub name: String,
     pub mesh: usize,
     pub xf: Mat4,
+    /// Piel de la malla si se dibuja con huesos (entonces `xf` no se usa al dibujar).
+    pub skin: Option<usize>,
+}
+
+/// Malla con huesos: índice de malla, de piel y AABB de reposo (espacio de modelo) para las sombras.
+#[derive(Debug, Clone)]
+pub struct SkinnedMesh {
+    pub mesh: usize,
+    pub skin: usize,
+    pub bind_aabb: Option<(Vec3, Vec3)>,
 }
 
 /// Escena glTF subida a la GPU.
@@ -46,12 +59,13 @@ pub struct GltfModel {
     pub meshes: Vec<Model>,
     pub instances: Vec<GltfInstance>,
     pub textures_ok: usize,
+    pub skinned: Vec<SkinnedMesh>,
 }
 
 impl GltfModel {
     /// Instancias para `Renderer::render_scene`, con `root` aplicado encima de la matriz de cada nodo.
     pub fn render_instances(&self, root: Mat4) -> Vec<crate::Instance<'_>> {
-        self.instances.iter().map(|i| crate::Instance { model: &self.meshes[i.mesh], xf: Some(root * i.xf) }).collect()
+        self.instances.iter().map(|i| crate::Instance { model: &self.meshes[i.mesh], xf: if i.skin.is_some() { None } else { Some(root * i.xf) } }).collect()
     }
     /// AABB de mundo de todas las instancias (con `root` aplicado).
     pub fn bounds(&self, root: Mat4) -> Option<(Vec3, Vec3)> {
@@ -219,22 +233,30 @@ impl Renderer {
         let mut cache: HashMap<(usize, bool), Option<wgpu::TextureView>> = HashMap::new();
         let mut textures_ok = 0usize;
         let mut meshes = Vec::new();
-        for mesh in &scene.meshes {
+        let mesh_skin = mesh_skins(scene);
+        let mut skinned = Vec::new();
+        for (mi, mesh) in scene.meshes.iter().enumerate() {
             let mut draws = Vec::new();
+            let mut any_skin = false;
             for p in &mesh.primitives {
                 if p.positions.is_empty() || p.indices.len() < 3 {
                     continue;
                 }
                 let n = p.positions.len();
+                let is_skin = mesh_skin[mi].is_some() && p.joints.len() == n && p.weights.len() == n;
                 let verts: Vec<Vertex> = (0..n)
-                    .map(|i| Vertex {
-                        pos: p.positions[i],
-                        normal: p.normals.get(i).copied().unwrap_or([0.0; 3]),
-                        uv: p.uv0.get(i).copied().unwrap_or([0.0; 2]),
-                        bones: [0; 4],
-                        weights: [1.0, 0.0, 0.0, 0.0],
+                    .map(|i| {
+                        let (bones, weights) = if is_skin { skin_vertex(p.joints[i], p.weights[i]) } else { ([0; 4], [1.0, 0.0, 0.0, 0.0]) };
+                        Vertex {
+                            pos: p.positions[i],
+                            normal: p.normals.get(i).copied().unwrap_or([0.0; 3]),
+                            uv: p.uv0.get(i).copied().unwrap_or([0.0; 2]),
+                            bones,
+                            weights,
+                        }
                     })
                     .collect();
+                any_skin |= is_skin;
                 let mat = p.material.and_then(|m| scene.materials.get(m)).cloned().unwrap_or_default();
                 let mut get = |this: &Self, idx: Option<usize>, srgb: bool| -> Option<wgpu::TextureView> {
                     let i = idx?;
@@ -256,7 +278,7 @@ impl Renderer {
                 // reflejo de entorno: cielo degradado (los metales no quedan negros)
                 ex.tex[3] = self.sky_cube.clone();
                 ex.has[2] = 1.0;
-                ex.mr = [mat.roughness, mat.metallic, mat.normal_scale, { let nm = mat.name.to_lowercase(); if nm.contains("agua") { 1.0 } else if nm.contains("copa") || nm.contains("hoja") || nm.contains("follaje") { 2.0 } else if nm.contains("claro_suelo") || nm.contains("claro_hierba") { 3.0 } else { 0.0 } }];
+                ex.mr = [mat.roughness, mat.metallic, mat.normal_scale, { let nm = mat.name.to_lowercase(); if is_water_name(&nm) { 1.0 } else if nm.contains("copa") || nm.contains("hoja") || nm.contains("follaje") { 2.0 } else if nm.contains("claro_suelo") || nm.contains("claro_hierba") { 3.0 } else { 0.0 } }];
                 // `_RM` glTF: siempre activo (textura blanca = solo factores)
                 ex.tex[1] = get(self, mat.metallic_roughness_tex, false).unwrap_or_else(|| self.white.clone());
                 ex.has[1] = 1.0;
@@ -276,9 +298,12 @@ impl Renderer {
                 ex.casts_shadow = blend == Blend::Opaque;
                 let cutoff = if mat.alpha_mode == AlphaMode::Mask { mat.alpha_cutoff.max(1e-3) } else { 0.0 };
                 let t = [color, self.white.clone(), self.white.clone()];
-                draws.push(self.make_draw(verts, Idx::List(&p.indices), mat.base_color_factor, [cutoff, 0.0, 0.0, 0.0], blend, &t, false, Vec::new(), ex));
+                draws.push(self.make_draw(verts, Idx::List(&p.indices), mat.base_color_factor, [cutoff, 0.0, 0.0, 0.0], blend, &t, is_skin, Vec::new(), ex));
             }
             let caster_aabb = crate::caster_bounds(&draws);
+            if let (true, Some(sk)) = (any_skin, mesh_skin[mi]) {
+                skinned.push(SkinnedMesh { mesh: mi, skin: sk, bind_aabb: caster_aabb });
+            }
             meshes.push(Model { draws, textures_ok: 0, textures_missing: Vec::new(), caster_aabb });
         }
         let instances = scene
@@ -290,10 +315,81 @@ impl Renderer {
                 if (opts.hide_collision && is_collision_name(&n.name)) || meshes[mesh].draws.is_empty() {
                     return None;
                 }
-                Some(GltfInstance { node: i, name: n.name.clone(), mesh, xf: mat4(&n.world) })
+                let skin = skinned.iter().any(|s| s.mesh == mesh).then_some(mesh_skin[mesh]).flatten();
+                Some(GltfInstance { node: i, name: n.name.clone(), mesh, xf: mat4(&n.world), skin })
             })
             .collect();
-        GltfModel { meshes, instances, textures_ok }
+        let mut gm = GltfModel { meshes, instances, textures_ok, skinned };
+        gm.pose(self, scene, None, 0.0, Mat4::IDENTITY);
+        gm
+    }
+}
+
+/// Piel usable por malla: la del primer nodo que la instancia, si cabe en la paleta.
+fn mesh_skins(scene: &Scene) -> Vec<Option<usize>> {
+    let mut out = vec![None; scene.meshes.len()];
+    for n in &scene.nodes {
+        if let (Some(m), Some(s)) = (n.mesh, n.skin) {
+            if m < out.len() && out[m].is_none() && scene.skins.get(s).is_some_and(|k| !k.joints.is_empty() && k.joints.len() <= crate::MAX_PALETTE && k.joints.len() == k.inverse_bind.len()) {
+                out[m] = Some(s);
+            }
+        }
+    }
+    out
+}
+
+/// Índices de hueso (u8) y pesos normalizados de un vértice; sin pesos válidos queda atado al hueso 0.
+fn skin_vertex(j: [u16; 4], w: [f32; 4]) -> ([u8; 4], [f32; 4]) {
+    let w = w.map(|x| if x.is_finite() && x > 0.0 { x } else { 0.0 });
+    let sum: f32 = w.iter().sum();
+    if sum <= 1e-6 {
+        return ([j[0].min(255) as u8, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+    }
+    (j.map(|x| x.min(255) as u8), w.map(|x| x / sum))
+}
+
+/// Escribe las paletas de las mallas con piel: `models[base + sm.mesh]`, pose de `anim` en `t` y `root` aplicado encima
+/// (se mete en la paleta porque estas mallas se dibujan sin matriz de instancia). Actualiza también el AABB de sombras.
+/// `anim` None = pose de reposo. Trabaja en espacio glTF (escena sin `to_engine_space` transpuesto).
+pub fn pose_models(r: &Renderer, scene: &Scene, models: &mut [Model], base: usize, skinned: &[SkinnedMesh], anim: Option<&gltf::Animation>, t: f32, root: Mat4) {
+    if skinned.is_empty() || scene.matrices_transposed {
+        return;
+    }
+    let world = scene.pose_world(anim, t);
+    for sm in skinned {
+        let (Some(skin), Some(model)) = (scene.skins.get(sm.skin), models.get_mut(base + sm.mesh)) else { continue };
+        let mats: Vec<crate::Mat3x4> = scene.skin_palette(skin, &world, None).iter().map(|m| crate::skin::to_3x4(&(root * mat4(m)))).collect();
+        for (i, d) in model.draws.iter().enumerate() {
+            if d.skinned {
+                r.set_palette(model, i, &mats);
+            }
+        }
+        if let Some((lo, hi)) = sm.bind_aabb {
+            // el esqueleto se mueve: caja de reposo ensanchada y llevada a mundo con la raíz
+            let pad = ((hi - lo) * 0.5).max(Vec3::splat(0.5));
+            let (mut a, mut b) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            for c in crate::lighting::aabb_corners(lo - pad, hi + pad) {
+                let q = root.transform_point3(c);
+                a = a.min(q);
+                b = b.max(q);
+            }
+            model.caster_aabb = Some((a, b));
+        }
+    }
+}
+
+/// Matrices de mundo (con `root`) de los nodos de malla rígidos (sin piel) bajo la animación `anim` en `t`.
+pub fn pose_instances(scene: &Scene, instances: &[GltfInstance], anim: Option<&gltf::Animation>, t: f32, root: Mat4) -> Vec<Mat4> {
+    let world = scene.pose_world(anim, t);
+    instances.iter().map(|i| root * world.get(i.node).map_or(i.xf, mat4)).collect()
+}
+
+impl GltfModel {
+    /// Pose de las mallas con piel de este modelo (ver [`pose_models`]).
+    pub fn pose(&mut self, r: &Renderer, scene: &Scene, anim: Option<&gltf::Animation>, t: f32, root: Mat4) {
+        let sk = std::mem::take(&mut self.skinned);
+        pose_models(r, scene, &mut self.meshes, 0, &sk, anim, t, root);
+        self.skinned = sk;
     }
 }
 
@@ -353,6 +449,72 @@ mod tests {
         assert!(t[0][1].abs() < 1e-5 && (Vec3::new(t[0][0], t[0][1], t[0][2]).length() - 1.0).abs() < 1e-5);
     }
 
+    /// Escena sintética: raíz (junta 0) -> junta 1 (a +1 en Y) que gira 90 grados en Z entre t=0 y t=1; un triángulo atado a la junta 1.
+    fn escena_con_piel() -> Scene {
+        use gltf::{math, Animation, Channel, ChannelPath, Interpolation, Mesh, Node, Primitive, Skin, Trs};
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let node = |name: &str, parent: Option<usize>, t: [f32; 3], mesh: Option<usize>, skin: Option<usize>| {
+            let local = math::from_trs(t, id, [1.0; 3]);
+            Node { name: name.into(), parent, children: vec![], mesh, skin, trs: Some(Trs { t, r: id, s: [1.0; 3] }), local, world: local, extras: None }
+        };
+        let mut s = Scene::default();
+        s.nodes = vec![node("raiz", None, [0.0; 3], None, None), node("codo", Some(0), [0.0, 1.0, 0.0], None, None), node("malla", None, [0.0; 3], Some(0), Some(0))];
+        s.nodes[1].world = math::from_trs([0.0, 1.0, 0.0], id, [1.0; 3]);
+        s.meshes.push(Mesh {
+            name: "m".into(),
+            primitives: vec![Primitive {
+                positions: vec![[1.0, 1.0, 0.0], [2.0, 1.0, 0.0], [1.0, 2.0, 0.0]],
+                indices: vec![0, 1, 2],
+                joints: vec![[1, 0, 0, 0]; 3],
+                weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+                ..Default::default()
+            }],
+        });
+        s.skins.push(Skin { name: "piel".into(), joints: vec![0, 1], inverse_bind: vec![math::IDENTITY, math::from_trs([0.0, -1.0, 0.0], id, [1.0; 3])], skeleton: Some(0) });
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        s.animations.push(Animation {
+            name: "doblar".into(),
+            duration: 1.0,
+            channels: vec![Channel { node: 1, path: ChannelPath::Rotation, interpolation: Interpolation::Linear, times: vec![0.0, 1.0], values: vec![id, [0.0, 0.0, h, h]] }],
+        });
+        s
+    }
+
+    #[test]
+    fn piel_sintetica_paleta_y_vertices() {
+        let s = escena_con_piel();
+        assert_eq!(mesh_skins(&s), vec![Some(0)]);
+        let (b, w) = skin_vertex([1, 0, 0, 0], [2.0, 0.0, 0.0, 0.0]);
+        assert_eq!((b[0], w), (1, [1.0, 0.0, 0.0, 0.0]));
+        assert_eq!(skin_vertex([3, 0, 0, 0], [0.0; 4]).1, [1.0, 0.0, 0.0, 0.0]);
+        // en reposo la paleta es la identidad; a t=1 el punto (1,1,0) gira alrededor del codo (0,1,0) hasta (0,2,0)
+        let pal = |t: f32| {
+            let w = s.pose_world(s.animations.first(), t);
+            s.skin_palette(&s.skins[0], &w, None)
+        };
+        let apply = |m: &gltf::Mat4, p: [f32; 3]| crate::skin::transform_point(&crate::skin::to_3x4(&mat4(m)), p);
+        let p0 = apply(&pal(0.0)[1], [1.0, 1.0, 0.0]);
+        let p1 = apply(&pal(1.0)[1], [1.0, 1.0, 0.0]);
+        assert!(Vec3::from(p0).distance(Vec3::new(1.0, 1.0, 0.0)) < 1e-5, "{p0:?}");
+        assert!(Vec3::from(p1).distance(Vec3::new(0.0, 2.0, 0.0)) < 1e-5, "{p1:?}");
+    }
+
+    #[test]
+    fn piel_sintetica_en_gpu() {
+        let Ok(mut r) = Renderer::new() else { return }; // sin GPU/adaptador: solo se prueba la parte de CPU
+        let s = escena_con_piel();
+        let mut g = r.load_gltf(&s, GltfOptions::default());
+        assert_eq!(g.skinned.len(), 1);
+        assert!(g.meshes[0].draws[0].skinned);
+        assert_eq!(g.meshes[0].draws[0].vertices[0].bones[0], 1);
+        assert_eq!(g.instances[0].skin, Some(0));
+        // las mallas con piel se dibujan sin matriz de instancia: la raíz va en la paleta
+        assert!(g.render_instances(Mat4::from_translation(Vec3::X)).iter().all(|i| i.xf.is_none()));
+        g.pose(&r, &s, s.animations.first(), 1.0, Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)));
+        let (lo, hi) = g.meshes[0].caster_aabb.unwrap();
+        assert!(lo.x > 10.0 && hi.x < 13.0, "{lo:?} {hi:?}");
+    }
+
     #[test]
     fn nombres_de_colision() {
         assert!(is_collision_name("COL_suelo") && !is_collision_name("Cube"));
@@ -374,4 +536,9 @@ mod tests {
         assert_eq!(p[0], [5.0, 0.0, 0.0]);
         assert!(world_triangles(&s, Mat4::IDENTITY, |n| !is_collision_name(n)).0.is_empty());
     }
+}
+
+/// ¿El nombre (en minusculas) de un material glTF designa agua? Convencion de nombres: `agua`, `water`, `lago`, `rio_`.
+pub fn is_water_name(lower: &str) -> bool {
+    lower.contains("agua") || lower.contains("water") || lower.contains("lago") || lower.starts_with("rio_")
 }

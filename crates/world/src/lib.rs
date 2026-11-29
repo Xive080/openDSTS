@@ -110,6 +110,16 @@ impl Kind {
     }
 }
 
+/// Animación glTF de una entidad `model`: `anim CLIP [VELOCIDAD] [loop|once]`.
+/// `clip` es el nombre de la animación del archivo (sin espacios) o su índice; "*" = la primera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelAnim {
+    pub clip: String,
+    /// Multiplicador del tiempo (1 = normal; negativo = al revés).
+    pub speed: f32,
+    pub looped: bool,
+}
+
 /// Entidad del mapa.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entity {
@@ -119,12 +129,14 @@ pub struct Entity {
     pub rot: Quat,
     pub scale: Vec3,
     pub kind: Kind,
+    /// Animación glTF (solo entidades `model` con archivo .glb/.gltf).
+    pub anim: Option<ModelAnim>,
     /// Propiedades libres clave=valor, en orden.
     pub props: Vec<(String, String)>,
 }
 impl Entity {
     pub fn new(name: &str, kind: Kind) -> Entity {
-        Entity { name: name.into(), parent: None, pos: Vec3::ZERO, rot: Quat::IDENTITY, scale: Vec3::ONE, kind, props: vec![] }
+        Entity { name: name.into(), parent: None, pos: Vec3::ZERO, rot: Quat::IDENTITY, scale: Vec3::ONE, kind, anim: None, props: vec![] }
     }
     pub fn local_matrix(&self) -> Mat4 {
         Mat4::from_trs(self.pos, self.rot, self.scale)
@@ -289,6 +301,11 @@ impl World {
                     out.push((i, format!("luz '{}' con radio <= 0 o intensidad < 0", e.name)));
                 }
             }
+            if let Some(a) = &e.anim {
+                if a.clip.is_empty() || a.clip.contains(char::is_whitespace) || !a.speed.is_finite() {
+                    out.push((i, format!("'{}' tiene una animación inválida", e.name)));
+                }
+            }
             for (k, _) in &e.props {
                 if k.is_empty() || k.contains(char::is_whitespace) {
                     out.push((i, format!("clave de propiedad inválida '{k}'")));
@@ -388,6 +405,25 @@ fn parse_body(e: &mut Entity, key: &str, rest: &str, a: &[&str], ln: usize) -> R
         }
         "scale" => {
             e.scale = if a.len() == 1 { Vec3::ONE * nums(a, 1, ln, "scale")?[0] } else { v3(&nums(a, 3, ln, "scale")?) }
+        }
+        "anim" => {
+            if !matches!(e.kind, Kind::Model { .. }) {
+                return Err(err(ln, format!("'anim' solo vale en entidades 'model', no en '{}'", e.kind.tag())));
+            }
+            let usage = || err(ln, "'anim' espera CLIP [velocidad] [loop|once]".into());
+            let Some((clip, rest)) = a.split_first() else { return Err(usage()) };
+            let (mut speed, mut looped) = (1.0f32, true);
+            for x in rest {
+                match *x {
+                    "loop" => looped = true,
+                    "once" => looped = false,
+                    n => match n.parse::<f32>() {
+                        Ok(v) if v.is_finite() => speed = v,
+                        _ => return Err(err(ln, format!("'{n}' no es velocidad ni loop|once en 'anim'"))),
+                    },
+                }
+            }
+            e.anim = Some(ModelAnim { clip: (*clip).into(), speed, looped });
         }
         "prop" => {
             let (k, v) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -514,6 +550,9 @@ impl fmt::Display for World {
                 }
                 _ => {}
             }
+            if let Some(a) = &e.anim {
+                let _ = writeln!(s, "  anim {} {} {}", a.clip, a.speed, if a.looped { "loop" } else { "once" });
+            }
             for (k, v) in &e.props {
                 let _ = writeln!(s, "  prop {k} {v}");
             }
@@ -637,5 +676,25 @@ mod claro_test {
         let w = World::parse(src).unwrap();
         assert_eq!(w.to_string(), src);
         assert!(w.entities.len() == 45 && w.env.fog.is_some() && w.by_kind("model").count() == 12 && w.by_kind("light").count() == 2);
+    }
+
+    #[test]
+    fn anim_ida_y_vuelta() {
+        let src = "dmap 1\nname a\n\nentity bicho model ../m/bicho.glb\n  pos 1 0 2\n  anim Walk 1.5 once\n  prop collide none\n\nentity otro model x.glb\n  anim 0\n";
+        let w = World::parse(src).unwrap();
+        assert_eq!(w.entity("bicho").unwrap().anim, Some(ModelAnim { clip: "Walk".into(), speed: 1.5, looped: false }));
+        assert_eq!(w.entity("otro").unwrap().anim, Some(ModelAnim { clip: "0".into(), speed: 1.0, looped: true }));
+        let again = World::parse(&w.to_string()).unwrap();
+        assert_eq!(again, w);
+        assert!(w.to_string().contains("  anim Walk 1.5 once\n"));
+    }
+
+    #[test]
+    fn anim_errores() {
+        let bad = |b: &str| World::parse(&format!("dmap 1\nentity e model x.glb\n  anim {b}\n")).is_err();
+        assert!(bad(""));
+        assert!(bad("Walk rapido"));
+        assert!(bad("Walk NaN"));
+        assert!(World::parse("dmap 1\nentity l light point\n  anim Walk\n").is_err());
     }
 }

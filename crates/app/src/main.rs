@@ -5,7 +5,7 @@
 //!   --saturation x --contrast x --tint r,g,b (ver `render::FrameOpts`).
 //!   --headless: sin ventana; simula N fotogramas (60 Hz, por defecto 300), imprime la posición cada medio segundo
 //!   y los triggers, y guarda --screenshot (render fuera de pantalla). --window con --screenshot/--frames abre la ventana,
-//!   corre N fotogramas, guarda la captura y sale. Sin mando (gilrs no incluido).
+//!   corre N fotogramas, guarda la captura y sale. Entrada via crate `input` (teclado/raton; mando con la feature `gamepad`).
 //!   --bench N (headless): mide N fotogramas fuera de pantalla.
 //!   --record DIR --path ruta.txt [--fps 30]: graba un vídeo (PNG numerados) con cámara cinematográfica; cada línea de la ruta es
 //!   `t x y z tx ty tz [fov_grados]` (ojo y objetivo; interpolación Catmull-Rom). Con ffmpeg: -framerate 30 -i DIR/f_%05d.png.
@@ -41,8 +41,101 @@ struct Cfg {
 }
 
 /// Todo lo que no depende de la ventana: mapa, personaje y estado de F1/F2.
+/// Compañero Digimon (modelo del juego con huesos) que sigue al protagonista.
+struct Digi {
+    model: Model,
+    rest: Vec<anim::Pose>,
+    parents: Vec<Option<u16>>,
+    w_rest: Vec<Mat4>,
+    idle: anim::Anim,
+    run: anim::Anim,
+    pos: Vec3,
+    yaw: f32,
+    moving: bool,
+    frame: f32,
+    /// Segundos que lleva quieto el protagonista.
+    idle_t: f32,
+    /// Sitio al que solo el Digimon puede entrar (el baño): va ahí cuando el protagonista se queda cerca.
+    lugar: Option<Vec3>,
+}
+const DIGI_SCALE: f32 = 0.8;
+const DIGI_FACING: f32 = 0.0;
+
+fn load_digi(r: &mut Renderer, assets: &mut Assets, id: &str, idle: &str, run: &str, pos: Vec3) -> Option<Digi> {
+    let gdata = assets.read(&format!("{id}.geom"))?;
+    let g = geom::Geom::parse(&gdata)?;
+    let idle = anim::Anim::parse(&assets.read(&format!("{id}_{idle}.anim"))?)?;
+    let run = anim::Anim::parse(&assets.read(&format!("{id}_{run}.anim"))?)?;
+    let rest: Vec<anim::Pose> = g.joints.iter().map(|j| anim::Pose { quat: j.quat_xyzw, trans: j.trans, scale: j.scale }).collect();
+    let parents: Vec<Option<u16>> = g.joints.iter().map(|j| j.parent).collect();
+    let w_rest = render::skin::world_matrices(&rest, &parents);
+    let model = r.load_model(&g, assets);
+    Some(Digi { model, rest, parents, w_rest, idle, run, pos, yaw: 0.0, moving: false, frame: 0.0, idle_t: 0.0, lugar: None })
+}
+
+impl Digi {
+    /// Sigue a `target` (suelo) con aceleración suave; devuelve si se mueve.
+    fn follow(&mut self, target: Vec3, player: Vec3, dt: f32) {
+        let mut to = Vec3::new(target.x - self.pos.x, 0.0, target.z - self.pos.z);
+        let dist = to.length();
+        if dist > 10.0 {
+            self.pos.x = target.x;
+            self.pos.z = target.z;
+            to = Vec3::ZERO;
+        }
+        self.moving = dist > 0.35;
+        if self.moving {
+            let dir = to / dist;
+            let speed = (dist * 2.2).clamp(0.6, 4.2);
+            let step = (speed * dt).min(dist);
+            self.pos.x += dir.x * step;
+            self.pos.z += dir.z * step;
+            let want = dir.x.atan2(dir.z);
+            self.yaw = lerp_angle(self.yaw, want, (dt * 8.0).min(1.0));
+        } else {
+            let look = (player.x - self.pos.x).atan2(player.z - self.pos.z);
+            self.yaw = lerp_angle(self.yaw, look, (dt * 3.0).min(1.0));
+        }
+        self.frame += dt * 30.0;
+    }
+    /// Escribe las paletas de huesos de este fotograma.
+    fn pose(&self, r: &Renderer) {
+        let an = if self.moving { &self.run } else { &self.idle };
+        let f = self.frame % an.frames.max(1) as f32;
+        let posed: Vec<anim::Pose> = (0..self.rest.len())
+            .map(|i| {
+                if i < an.tracks {
+                    let (q, t, s) = an.sample(i, f);
+                    anim::compose(&self.rest[i], &anim::Pose { quat: q, trans: t, scale: s }, anim::Order::RestDelta)
+                } else {
+                    self.rest[i]
+                }
+            })
+            .collect();
+        let w_anim = render::skin::world_matrices(&posed, &self.parents);
+        let m = Mat4::from_translation(self.pos) * Mat4::from_rotation_y(self.yaw + DIGI_FACING) * Mat4::from_scale(Vec3::splat(DIGI_SCALE));
+        let pal = render::skin::joint_palette(m, &w_anim, &self.w_rest);
+        for (i, d) in self.model.draws.iter().enumerate() {
+            if !d.palette.is_empty() {
+                let mats: Vec<render::skin::Mat3x4> = d.palette.iter().map(|&j| pal.get(j as usize).map_or(render::skin::IDENTITY_3X4, render::skin::to_3x4)).collect();
+                r.set_palette(&self.model, i, &mats);
+            }
+        }
+    }
+}
+
+fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
+    let mut d = (b - a) % std::f32::consts::TAU;
+    if d > std::f32::consts::PI { d -= std::f32::consts::TAU } else if d < -std::f32::consts::PI { d += std::f32::consts::TAU }
+    a + d * t
+}
+
 struct Session {
+    /// Cambio de mapa pedido por un trigger `ir:mapa.dmap[@spawn]`.
+    next: Option<(String, Option<String>)>,
+    map_path: String,
     map: MapScene,
+    digi: Option<Digi>,
     player: Model,
     /// Protagonista (GLB con piezas articuladas); si existe sustituye al cilindro provisional.
     hero: Option<render::gltf_scene::GltfModel>,
@@ -77,11 +170,11 @@ fn collide_params() -> collide::ControllerParams {
     collide::ControllerParams::default()
 }
 
-fn make_session(r: &mut Renderer, cfg: &Cfg) -> Result<Session, String> {
-    let src = std::fs::read_to_string(&cfg.map).map_err(|e| format!("{}: {e}", cfg.map))?;
-    let world = world::World::parse(&src).map_err(|e| format!("{}: {e}", cfg.map))?;
+fn make_session(r: &mut Renderer, cfg: &Cfg, map_path: &str, spawn_name: Option<&str>) -> Result<Session, String> {
+    let src = std::fs::read_to_string(map_path).map_err(|e| format!("{map_path}: {e}"))?;
+    let world = world::World::parse(&src).map_err(|e| format!("{map_path}: {e}"))?;
     let mut assets = Assets::open_gamedata(&cfg.gamedata).map_err(|e| format!("gamedata: {e}"))?;
-    let base = std::path::Path::new(&cfg.map).parent().unwrap_or(std::path::Path::new("."));
+    let base = std::path::Path::new(map_path).parent().unwrap_or(std::path::Path::new("."));
     let t0 = Instant::now();
     let mut map = map::load_map(r, &mut assets, &world, base);
     let cli = map.args_with_look(&cfg.args);
@@ -98,16 +191,32 @@ fn make_session(r: &mut Renderer, cfg: &Cfg) -> Result<Session, String> {
         println!("AVISO: {w}");
     }
     let cp: Vec<collide::Vec3> = map.col_positions.iter().map(|v| collide::Vec3::new(v[0], v[1], v[2])).collect();
-    let mesh = collide::TriMesh::new(&cp, &map.col_indices);
-    println!("mapa '{}' cargado en {:.1}s: {} instancias, {} triángulos de colisión, {} spawns, {} triggers", map.name, t0.elapsed().as_secs_f32(), map.instances.len(), mesh.len(), map.spawns.len(), map.triggers.len());
-    let (spawn, yaw) = match map.spawns.first() {
+    let statics = collide::TriMesh::new(&cp, &map.col_indices);
+    let mut inst = collide::InstancedColliders::new();
+    let models: Vec<Option<usize>> = map
+        .col_models
+        .iter()
+        .map(|(p, i)| {
+            let p: Vec<collide::Vec3> = p.iter().map(|v| collide::Vec3::new(v[0], v[1], v[2])).collect();
+            Some(inst.add_model(&p, i))
+        })
+        .collect();
+    for ci in &map.col_instances {
+        if models[ci.model].and_then(|m| inst.add_instance(m, ci.to_world, ci.id)).is_none() {
+            println!("AVISO: instancia de colisión {} descartada (matriz singular o modelo vacío)", ci.id);
+        }
+    }
+    let mesh = collide::CollisionWorld::new(statics, inst);
+    println!("mapa '{}' cargado en {:.1}s: {} instancias, {} triángulos de colisión estáticos + {} instancias de colisión ({} modelos), {} spawns, {} triggers", map.name, t0.elapsed().as_secs_f32(), map.instances.len(), mesh.static_len(), map.col_instances.len(), map.col_models.len(), map.spawns.len(), map.triggers.len());
+    let chosen = spawn_name.and_then(|n| map.spawns.iter().find(|s| s.name == n)).or(map.spawns.first());
+    let (spawn, yaw) = match chosen {
         Some(s) => (s.pos + Vec3::Y * 0.2, s.yaw),
         None => {
             println!("AVISO: el mapa no tiene spawn; se usa el origen");
             (Vec3::new(0.0, map.ground(0.0, 0.0) + 2.0, 0.0), 0.0)
         }
     };
-    let game = Game::new(mesh, map.triggers.clone(), spawn, yaw);
+    let game = Game::with_world(mesh, map.triggers.clone(), spawn, yaw);
     let player = player_model(r, &mut assets);
     let hero_path = opt(&cfg.args, "--hero").unwrap_or_else(|| "/home/deck/DSTS-textures/maps/obj/protagonista.glb".into());
     let hero = gltf::Gltf::load(std::path::Path::new(&hero_path)).ok().map(|sc| r.load_gltf(&sc, render::gltf_scene::GltfOptions::default()));
@@ -123,13 +232,28 @@ fn make_session(r: &mut Renderer, cfg: &Cfg) -> Result<Session, String> {
             game.cam_pitch = n[2].to_radians();
         }
     }
+    let digi = if cfg.args.iter().any(|a| a == "--no-digimon") {
+        None
+    } else {
+        let id = opt(&cfg.args, "--digimon").unwrap_or_else(|| "chr050".into());
+        let p = game.pos();
+        load_digi(r, &mut assets, &id, "bn01", "br01", Vec3::new(p.x - 1.2, p.y, p.z - 1.2))
+    };
+    let mut digi = digi;
+    if let (Some(d), Some(b)) = (digi.as_mut(), world.entities.iter().find(|e| e.name == "bano")) {
+        let m = world.world_matrix(&b.name).unwrap_or(b.local_matrix());
+        d.lugar = Some(Vec3::new(m.0[12], 0.0, m.0[14]));
+    }
     let env = map.env;
-    Ok(Session { fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0 })
+    Ok(Session { next: None, map_path: map_path.to_string(), digi, fog: (env.fog_start, env.fog_end), env, day_env, lights, lights_on: true, post: opts.post, tiles: opts.tiles, map, player, hero, walk: 0.0, last_xz: (spawn.x, spawn.z), game, t: 0.0, held: Input::default(), frame: 0 })
 }
 
 impl Session {
     fn instances(&self) -> Vec<Instance<'_>> {
         let mut v = self.map.render_instances();
+        if let Some(d) = &self.digi {
+            v.push(Instance { model: &d.model, xf: None });
+        }
         if !self.game.free {
             match &self.hero {
                 Some(h) => {
@@ -137,6 +261,20 @@ impl Session {
                     let moving = self.held.fwd != 0.0 || self.held.right != 0.0;
                     let (sw, bob) = if moving { (self.walk.sin(), self.walk.sin().abs()) } else { (0.0, 0.0) };
                     let breathe = (self.t * 2.0).sin() * 0.004;
+                    // modelo con fotogramas horneados (`reposo`, `marcha_NN`): se dibuja el que toca según la fase de la caminata
+                    let nf = h.instances.iter().filter(|g| g.name.starts_with("marcha_")).count();
+                    if nf > 0 {
+                        let want = if moving {
+                            let k = ((self.walk / std::f32::consts::TAU).rem_euclid(1.0) * nf as f32) as usize % nf;
+                            format!("marcha_{k:02}")
+                        } else {
+                            "reposo".to_string()
+                        };
+                        for gi in h.instances.iter().filter(|g| g.name.starts_with(&want)) {
+                            v.push(Instance { model: &h.meshes[gi.mesh], xf: Some(root * gi.xf) });
+                        }
+                        return v;
+                    }
                     for gi in &h.instances {
                         let (a, dy) = match gi.name.as_str() {
                             n if n.starts_with("pierna_I") => (-0.62 * sw, 0.0),
@@ -154,6 +292,13 @@ impl Session {
             }
         }
         v
+    }
+    /// Actualiza lo que depende del renderizador antes de dibujar (paletas de huesos del Digimon).
+    fn prep(&mut self, r: &Renderer) {
+        if let Some(d) = &self.digi {
+            d.pose(r);
+        }
+        self.map.animate(r, self.t);
     }
     fn extras(&self) -> Extras<'_> {
         Extras { lights: if self.lights_on { &self.lights } else { &[] }, post: self.post, tiles: self.tiles }
@@ -202,6 +347,11 @@ impl Session {
         self.held = inp;
         for ev in self.game.update(dt, &inp) {
             println!("[trigger] {ev}");
+            if let Some(rest) = ev.strip_prefix("ir:") {
+                let (m, sp) = rest.split_once('@').map_or((rest, None), |(a, b)| (a, Some(b.to_string())));
+                let dir = std::path::Path::new(&self.map_path).parent().unwrap_or(std::path::Path::new("."));
+                self.next = Some((dir.join(m).to_string_lossy().to_string(), sp));
+            }
         }
         self.t += dt;
         self.frame += 1;
@@ -209,9 +359,21 @@ impl Session {
         let d = ((p.x - self.last_xz.0).powi(2) + (p.z - self.last_xz.1).powi(2)).sqrt();
         self.last_xz = (p.x, p.z);
         self.walk += d * 4.6; // ~1,4 rad por metro: zancada corta de personaje bajito
+        if let Some(dg) = &mut self.digi {
+            let h = self.game.heading;
+            let target = p + Vec3::new(h.sin() * 0.2 + h.cos() * 1.1, 0.0, h.cos() * 0.2 - h.sin() * 1.1);
+            let quieto = inp.fwd == 0.0 && inp.right == 0.0;
+            dg.idle_t = if quieto { dg.idle_t + dt } else { 0.0 };
+            let target = match dg.lugar {
+                Some(l) if dg.idle_t > 1.5 && (l - p).length() < 7.0 => Vec3::new(l.x, 0.0, l.z),
+                _ => target,
+            };
+            dg.follow(target, p, dt);
+            dg.pos.y = self.map.ground(dg.pos.x, dg.pos.z);
+        }
     }
     /// Mide `n` fotogramas fuera de pantalla (incluye la lectura a CPU).
-    fn screenshot_timing(&self, r: &Renderer, (w, h): (u32, u32), n: u32) {
+    fn screenshot_timing(&mut self, r: &Renderer, (w, h): (u32, u32), n: u32) {
         r.gpu_timing.set(true);
         r.anim_time.set(self.t);
         let t = Instant::now();
@@ -219,6 +381,7 @@ impl Session {
         let mut ps = [0.0f32; 4];
         let mut v = Vec::new();
         for _ in 0..n {
+            self.prep(r);
             r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &self.extras());
             let g = r.last_gpu_ms.get().unwrap_or(0.0);
             gpu += g;
@@ -232,8 +395,9 @@ impl Session {
         println!("bench GPU mediana {:.2} ms; pasadas medias (ms): sombras {:.2}, escena {:.2}, AO {:.2}, post {:.2}", v[v.len() / 2], ps[0] / n as f32, ps[1] / n as f32, ps[2] / n as f32, ps[3] / n as f32);
         r.gpu_timing.set(false);
     }
-    fn screenshot(&self, r: &Renderer, path: &str, (w, h): (u32, u32)) {
+    fn screenshot(&mut self, r: &Renderer, path: &str, (w, h): (u32, u32)) {
         r.anim_time.set(self.t);
+        self.prep(r);
         let img = r.render_scene_ex(&self.instances(), &self.env, &self.game.camera(), w, h, &self.extras());
         std::fs::write(path, encode_png(w, h, &img)).unwrap();
         println!("captura escrita: {path} ({w}x{h})");
@@ -279,6 +443,17 @@ fn path_camera(k: &[Key], t: f32) -> render::Camera {
     render::Camera { eye, target: tgt, near: 0.1, far: 400.0, fov_y: (a.fov + (b.fov - a.fov) * u).to_radians() }
 }
 
+/// Si un trigger pidió cambiar de mapa, carga el nuevo y sustituye la sesión.
+fn maybe_switch(s: &mut Session, r: &mut Renderer, cfg: &Cfg) {
+    if let Some((path, sp)) = s.next.take() {
+        println!("cambio de mapa -> {path} (spawn {:?})", sp);
+        match make_session(r, cfg, &path, sp.as_deref()) {
+            Ok(n) => *s = n,
+            Err(e) => println!("ERROR al cambiar de mapa: {e}"),
+        }
+    }
+}
+
 fn record(s: &mut Session, r: &Renderer, cfg: &Cfg, dir: &str) {
     let path = opt(&cfg.args, "--path").unwrap_or_else(|| panic!("--record necesita --path ruta.txt"));
     let keys = parse_path(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")));
@@ -295,6 +470,7 @@ fn record(s: &mut Session, r: &Renderer, cfg: &Cfg, dir: &str) {
         s.t = t;
         r.anim_time.set(t);
         let cam = path_camera(&keys, t);
+        s.prep(r);
         let img = r.render_scene_ex(&s.instances(), &s.env, &cam, cfg.size.0, cfg.size.1, &s.extras());
         std::fs::write(format!("{dir}/f_{f:05}.png"), encode_png(cfg.size.0, cfg.size.1, &img)).unwrap();
         if f % 30 == 0 {
@@ -305,7 +481,7 @@ fn record(s: &mut Session, r: &Renderer, cfg: &Cfg, dir: &str) {
 }
 
 /// Graba una caminata en tercera persona: el guion (`--script`) mueve al personaje y la cámara orbital lo sigue.
-fn record_walk(s: &mut Session, r: &Renderer, cfg: &Cfg, dir: &str) {
+fn record_walk(s: &mut Session, r: &mut Renderer, cfg: &Cfg, dir: &str) {
     let fps: f32 = opt(&cfg.args, "--fps").map_or(30.0, |x| x.parse().expect("--fps N"));
     let speed: f32 = opt(&cfg.args, "--speed").map_or(1.0, |x| x.parse().expect("--speed 0..1"));
     let secs: f32 = opt(&cfg.args, "--secs").map_or(20.0, |x| x.parse().expect("--secs S"));
@@ -324,7 +500,8 @@ fn record_walk(s: &mut Session, r: &Renderer, cfg: &Cfg, dir: &str) {
             for k in keys {
                 s.press(&k);
             }
-            s.step(dt * speed, cfg.script.held(t)); // el controlador normaliza la entrada: se camina más despacio ralentizando su reloj
+            s.step(dt * speed, cfg.script.held(t));
+            maybe_switch(s, r, cfg); // el controlador normaliza la entrada: se camina más despacio ralentizando su reloj
             t += dt;
         }
         r.anim_time.set(t);
@@ -332,6 +509,7 @@ fn record_walk(s: &mut Session, r: &Renderer, cfg: &Cfg, dir: &str) {
             let p = s.game.pos();
             println!("t={t:.1} x={:.1} z={:.1}", p.x, p.z);
         }
+        s.prep(r);
         let img = r.render_scene_ex(&s.instances(), &s.env, &s.game.camera(), cfg.size.0, cfg.size.1, &s.extras());
         std::fs::write(format!("{dir}/f_{f:05}.png"), encode_png(cfg.size.0, cfg.size.1, &img)).unwrap();
     }
@@ -341,13 +519,13 @@ fn record_walk(s: &mut Session, r: &Renderer, cfg: &Cfg, dir: &str) {
 fn headless(cfg: Cfg) {
     let mut r = Renderer::new().expect("wgpu");
     println!("GPU: {}", r.adapter_name);
-    let mut s = make_session(&mut r, &cfg).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = make_session(&mut r, &cfg, &cfg.map, None).unwrap_or_else(|e| panic!("{e}"));
     if let Some(dir) = opt(&cfg.args, "--record") {
         record(&mut s, &r, &cfg, &dir);
         return;
     }
     if let Some(dir) = opt(&cfg.args, "--record-walk") {
-        record_walk(&mut s, &r, &cfg, &dir);
+        record_walk(&mut s, &mut r, &cfg, &dir);
         return;
     }
     let frames = cfg.frames.unwrap_or(300);
@@ -365,6 +543,7 @@ fn headless(cfg: Cfg) {
             s.press(&k);
         }
         s.step(dt, cfg.script.held(t));
+        maybe_switch(&mut s, &mut r, &cfg);
         if f % 30 == 29 {
             let p = s.game.pos();
             println!("t={:.1}s pies=({:.2}, {:.2}, {:.2}) suelo={} h={:.2}", t + dt, p.x, p.y, p.z, if s.game.ctrl.grounded { "sí" } else { "no" }, s.map.ground(p.x, p.z));
@@ -390,7 +569,7 @@ struct State {
     presenter: render::present::Presenter,
     r: Renderer,
     s: Session,
-    keys: [bool; 8],
+    inp: input::Input,
     last: Instant,
     fps_t: Instant,
     fps_n: u32,
@@ -403,12 +582,6 @@ struct App {
     err: Option<String>,
 }
 
-const K_W: usize = 0;
-const K_A: usize = 1;
-const K_S: usize = 2;
-const K_D: usize = 3;
-const K_SPACE: usize = 4;
-const K_SHIFT: usize = 5;
 
 impl State {
     fn new(el: &ActiveEventLoop, cfg: &Cfg) -> Result<State, String> {
@@ -422,8 +595,8 @@ impl State {
         let cfg_surf = r.configure_surface(&surface, size.width, size.height);
         println!("ventana {}x{}, formato de superficie {:?}", cfg_surf.width, cfg_surf.height, cfg_surf.format);
         let presenter = r.make_presenter(cfg_surf.format);
-        let s = make_session(&mut r, cfg)?;
-        let mut st = State { window, surface, cfg_surf, presenter, r, s, keys: [false; 8], last: Instant::now(), fps_t: Instant::now(), fps_n: 0, grabbed: false };
+        let s = make_session(&mut r, cfg, &cfg.map, None)?;
+        let mut st = State { window, surface, cfg_surf, presenter, r, s, inp: input::Input::new(), last: Instant::now(), fps_t: Instant::now(), fps_n: 0, grabbed: false };
         if cfg.frames.is_none() && cfg.screenshot.is_none() {
             st.grab(true);
         }
@@ -438,8 +611,8 @@ impl State {
     }
 
     fn input(&self) -> Input {
-        let k = |i: usize| self.keys[i] as i32 as f32;
-        let mut inp = Input { fwd: k(K_W) - k(K_S), right: k(K_D) - k(K_A), up: k(K_SPACE) - k(K_SHIFT), jump: self.keys[K_SPACE] };
+        let ax = self.inp.axes();
+        let mut inp = Input { fwd: ax.move_y, right: ax.move_x, up: ax.vertical, jump: self.inp.held(input::Action::Jump) };
         if self.s.game.free {
             inp.jump = false;
         } else {
@@ -453,6 +626,11 @@ impl State {
         let dt = if cfg.frames.is_some() { 1.0 / 60.0 } else { now.duration_since(self.last).as_secs_f32().min(0.1) };
         self.last = now;
         let inp = if cfg.script.0.is_empty() {
+            self.inp.poll();
+            let (dy, dp) = self.inp.look_delta(dt);
+            if dy != 0.0 || dp != 0.0 {
+                self.s.game.look(dy, dp);
+            }
             self.input()
         } else {
             let t = self.s.t;
@@ -466,8 +644,10 @@ impl State {
             cfg.script.held(t)
         };
         self.s.step(dt, inp);
+        maybe_switch(&mut self.s, &mut self.r, cfg);
         let (w, h) = (self.cfg_surf.width, self.cfg_surf.height);
         self.r.anim_time.set(self.s.t);
+        self.s.prep(&self.r);
         let ok = self.r.render_to_surface(&self.surface, &self.presenter, &self.s.instances(), &self.s.env, &self.s.game.camera(), w, h, &self.s.extras());
         if !ok {
             let size = self.window.inner_size();
@@ -518,12 +698,13 @@ impl ApplicationHandler for App {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
                 match code {
                     KeyCode::Escape if down => el.exit(),
-                    KeyCode::KeyW => st.keys[K_W] = down,
-                    KeyCode::KeyA => st.keys[K_A] = down,
-                    KeyCode::KeyS => st.keys[K_S] = down,
-                    KeyCode::KeyD => st.keys[K_D] = down,
-                    KeyCode::Space => st.keys[K_SPACE] = down,
-                    KeyCode::ShiftLeft | KeyCode::ShiftRight => st.keys[K_SHIFT] = down,
+                    KeyCode::KeyW => st.inp.set_key(input::Key::W, down),
+                    KeyCode::KeyA => st.inp.set_key(input::Key::A, down),
+                    KeyCode::KeyS => st.inp.set_key(input::Key::S, down),
+                    KeyCode::KeyD => st.inp.set_key(input::Key::D, down),
+                    KeyCode::Space => st.inp.set_key(input::Key::Space, down),
+                    KeyCode::ShiftLeft | KeyCode::ShiftRight => st.inp.set_key(input::Key::Shift, down),
+                    KeyCode::KeyE => st.inp.set_key(input::Key::E, down),
                     KeyCode::F1 if down && !event.repeat => st.s.press("f1"),
                     KeyCode::F2 if down && !event.repeat => st.s.press("f2"),
                     KeyCode::F3 if down && !event.repeat => st.s.press("f3"),

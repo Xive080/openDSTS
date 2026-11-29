@@ -1,7 +1,7 @@
 //! Estado de juego: personaje (cápsula de `collide`), cámara en tercera persona o libre, triggers y respawn.
 //! No toca la GPU: se prueba con mallas de colisión construidas en código.
 
-use collide::{Controller, ControllerParams, Ray, TriMesh};
+use collide::{CollisionWorld, Controller, ControllerParams, InstancedColliders, Ray, TriMesh, TriSource};
 use glam::{Mat4, Vec3};
 use render::map::MapTrigger;
 
@@ -29,7 +29,7 @@ fn gv(v: collide::Vec3) -> Vec3 {
 }
 
 pub struct Game {
-    mesh: TriMesh,
+    mesh: CollisionWorld,
     pub ctrl: Controller,
     spawn: Vec3,
     /// Orientación del personaje: el frente es (sin h, 0, cos h).
@@ -51,6 +51,10 @@ pub struct Game {
 impl Game {
     /// `spawn`: posición y yaw (0 = mira a +Z). El personaje cae desde ahí hasta el suelo.
     pub fn new(mesh: TriMesh, triggers: Vec<MapTrigger>, spawn: Vec3, spawn_yaw: f32) -> Game {
+        Self::with_world(CollisionWorld::new(mesh, InstancedColliders::new()), triggers, spawn, spawn_yaw)
+    }
+    /// Como `new`, con colisión estática + modelos instanciados (BVH compartido).
+    pub fn with_world(mesh: CollisionWorld, triggers: Vec<MapTrigger>, spawn: Vec3, spawn_yaw: f32) -> Game {
         let n = triggers.len();
         Game {
             mesh,
@@ -185,6 +189,23 @@ mod tests {
         (0..(secs * 60.0) as usize).flat_map(|_| g.update(1.0 / 60.0, &inp)).collect()
     }
     const ADELANTE: Input = Input { fwd: 1.0, right: 0.0, up: 0.0, jump: false };
+
+    #[test]
+    fn dos_instancias_del_mismo_modelo_sostienen_al_jugador() {
+        // un modelo (caja de 1x0.5x1 de semiancho) compartido, dos instancias a distinta altura
+        let (p, i) = caja(Vec3::new(-1.0, -0.5, -1.0), Vec3::new(1.0, 0.0, 1.0));
+        let cp: Vec<collide::Vec3> = p.iter().map(|v| collide::Vec3::new(v[0], v[1], v[2])).collect();
+        let xf = |t: Vec3| Mat4::from_translation(t).to_cols_array_2d();
+        for (x, y) in [(0.0, 3.0), (30.0, 7.0)] {
+            let mut inst2 = InstancedColliders::new();
+            let m2 = inst2.add_model(&cp, &i);
+            inst2.add_instance(m2, xf(Vec3::new(0.0, 3.0, 0.0)), 0).unwrap();
+            inst2.add_instance(m2, xf(Vec3::new(30.0, 7.0, 0.0)), 1).unwrap();
+            let mut g = Game::with_world(CollisionWorld::new(TriMesh::new(&[], &[]), inst2), vec![], Vec3::new(x, y + 1.5, 0.0), 0.0);
+            correr(&mut g, 1.0, Input::default());
+            assert!(g.ctrl.grounded && (g.pos().y - y).abs() < 0.05, "x={x} pos={:?}", g.pos());
+        }
+    }
 
     #[test]
     fn camina_hacia_delante_de_la_camara() {

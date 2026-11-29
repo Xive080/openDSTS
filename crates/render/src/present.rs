@@ -77,7 +77,9 @@ impl Renderer {
             Err(wgpu::SurfaceError::Timeout) => return true,
             Err(_) => return false,
         };
+        self.taa_live.set(true);
         let (mut enc, resolve) = self.encode_scene(insts, env, cam, w, h, ex);
+        self.taa_live.set(false);
         let src = resolve.create_view(&Default::default());
         let view = frame.texture.create_view(&Default::default());
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {

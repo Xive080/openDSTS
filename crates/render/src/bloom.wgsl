@@ -127,7 +127,7 @@ fn grade_photo(lin: vec3<f32>) -> vec3<f32> {
     let lg = dot(g, vec3<f32>(0.2126, 0.7152, 0.0722));
     let warm = (1.0 - smoothstep(0.08, 0.14, h.x)) * smoothstep(0.08, 0.25, h.y);
     let dark_green = wg * (1.0 - smoothstep(0.22, 0.42, lg));
-    let k = 1.0 + 0.12 * warm + 0.0 * dark_green - 0.12 * wb;
+    let k = 1.0 - 0.34 * warm * smoothstep(0.38, 0.62, h.y) + 0.0 * dark_green - 0.12 * wb;
     let bright_green = wg * smoothstep(0.30, 0.48, lg);   // hierba abierta (clara), no copas
     g = mix(vec3<f32>(lg), g, k) * (1.0 + 0.24 * wb) * mix(vec3<f32>(1.0), vec3<f32>(1.04, 1.03, 0.99), bright_green);
     return pow(max(g, vec3<f32>(0.0)), vec3<f32>(2.2));

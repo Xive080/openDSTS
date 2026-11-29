@@ -72,6 +72,12 @@ impl Post {
         if let Some(v) = num("--quality") {
             self.quality = v.max(0.0) as u32;
         }
+        if a.iter().any(|x| x == "--ssr") {
+            self.quality |= crate::lighting::Q_SSR;
+        }
+        if a.iter().any(|x| x == "--taa") {
+            self.quality |= crate::lighting::Q_TAA;
+        }
         if let Some(t) = val("--tint") {
             let v: Vec<f32> = t.split(',').filter_map(|x| x.parse().ok()).collect();
             if v.len() == 3 {

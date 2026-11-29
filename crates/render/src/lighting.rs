@@ -52,6 +52,10 @@ pub const Q_AGX: u32 = 8192;
 pub const Q_MATTE: u32 = 16384;
 /// Detalle fino de hierba en coordenadas de mundo (grano de 1-2 cm) sobre los materiales del suelo.
 pub const Q_GRASS_DETAIL: u32 = 32768;
+/// SSR: reflejos en espacio de pantalla (marcha en la profundidad HDR) sobre el agua, con espuma de orilla y absorcion.
+pub const Q_SSR: u32 = 65536;
+/// TAA: jitter Halton + historial reproyectado con clamp de vecindad (solo en presentacion en vivo, o con `Renderer::taa_offscreen`).
+pub const Q_TAA: u32 = 131072;
 /// Radio (texels de la cascada) de la penumbra de las sombras suaves.
 pub const SOFT_SHADOW_TEXELS: f32 = 2.6;
 /// Ganancia del cielo como fuente de luz (ambiente difuso y reflejo): el cielo aporta ~1/4 de lo que el sol.

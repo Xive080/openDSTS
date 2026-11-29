@@ -29,6 +29,7 @@ const Q_FOG: u32 = 1024u;
 const Q_CONTACT: u32 = 4096u;
 const Q_MATTE: u32 = 16384u;
 const Q_GRASS_DETAIL: u32 = 32768u;
+const Q_SSR: u32 = 65536u;
 // Canal verde del mapa de normales: apunta hacia +v (convención D3D), la misma dirección que la bitangente
 // cross(N,T)*w de los vértices del juego (verificado, ver informe). +1 = tal cual; -1 invertiría el relieve.
 const NORMAL_Y: f32 = 1.0;
@@ -658,7 +659,9 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
         let fk = clamp((dist - g.fogp.x) / max(g.fogp.y - g.fogp.x, 1e-3), 0.0, 1.0);
         col = mix(col, fog_rgb, fk * fk * (3.0 - 2.0 * fk));
     }
-    return vec4<f32>(col, t.a);
+    // el agua opaca se marca en el alfa (0.5) para que la pasada SSR la reconozca
+    let water_mark = (g.flags.z & Q_SSR) != 0u && water && t.a > 0.99;
+    return vec4<f32>(col, select(t.a, 0.5, water_mark));
 }
 
 // ---------------------------------------------------------------- cielo

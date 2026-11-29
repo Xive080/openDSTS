@@ -7,6 +7,7 @@ pub mod cubemap;
 pub mod dds;
 pub mod bloom;
 mod ao;
+mod fx;
 pub mod gltf_scene;
 pub mod lights;
 pub mod map;
@@ -320,6 +321,15 @@ pub struct Renderer {
     pub anim_time: std::cell::Cell<f32>,
     /// Medir el tiempo de GPU en cada fotograma (apagado por defecto; tiene un pequeño coste).
     pub gpu_timing: std::cell::Cell<bool>,
+    /// Permitir TAA (`Q_TAA`) tambien en dibujos fuera de pantalla (capturas, grabaciones). Apagado por defecto: las capturas
+    /// `--screenshot` son deterministas (sin jitter ni historial); la presentacion en vivo siempre lo usa.
+    pub taa_offscreen: std::cell::Cell<bool>,
+    taa_live: std::cell::Cell<bool>,
+    taa_frame: std::cell::Cell<u32>,
+    taa_hist: std::cell::RefCell<Option<fx::TaaState>>,
+    /// Cache de sombras entre fotogramas: textura de cascadas persistente y la clave de lo ya dibujado en cada una.
+    shadow_cache: std::cell::RefCell<Option<ShadowCache>>,
+    fx: fx::FxPipes,
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Índice = `lista * 3 + mezcla` (lista: triángulos con índices u32; si no, tiras u16 con reinicio).
@@ -641,6 +651,12 @@ impl Renderer {
             last_pass_ms: Default::default(),
             anim_time: Default::default(),
             gpu_timing: Default::default(),
+            taa_offscreen: Default::default(),
+            taa_live: Default::default(),
+            taa_frame: Default::default(),
+            taa_hist: Default::default(),
+            shadow_cache: Default::default(),
+            fx: fx::FxPipes::new(&device),
             device,
             queue,
             pipelines,
@@ -941,7 +957,16 @@ impl Renderer {
         let st = lt.stages;
         let to_sun = Vec3::new(env.light_dir[0], env.light_dir[1], env.light_dir[2]).normalize_or(Vec3::Y);
         let fog_on = env.fog_start < 1e8;
-        let vp = cam.view_proj(aspect);
+        let vp_clean = cam.view_proj(aspect);
+        // TAA: jitter sub-pixel de la proyeccion (solo en vivo o si se pide fuera de pantalla)
+        let taa_on = hdr && st.light && ex.post.quality & lighting::Q_TAA != 0 && (self.taa_live.get() || self.taa_offscreen.get());
+        let vp = if taa_on {
+            let f = self.taa_frame.get();
+            self.taa_frame.set(f.wrapping_add(1));
+            fx::jittered(vp_clean, fx::jitter(f), w, h)
+        } else {
+            vp_clean
+        };
 
         // --- cascadas del sol: ajustadas al frustum de la cámara y a los casters de la escena
         let caster = scene_caster_bounds(insts);
@@ -989,6 +1014,8 @@ impl Renderer {
         let quality = if hdr && st.light { ex.post.quality } else { 0 };
         let sky_sh = if quality & lighting::Q_IBL != 0 { lighting::sky_sh(horizon, lt.sky_zenith, [env.ground[0] * 0.6, env.ground[1] * 0.6, env.ground[2] * 0.6], lighting::SKY_GAIN / lt.exposure.max(1e-3)) } else { [[0.0; 4]; 9] };
         let ao_on = quality & lighting::Q_AO != 0;
+        let ssr_on = quality & lighting::Q_SSR != 0;
+        let keep_depth = ao_on || ssr_on || taa_on;
         let shadow_lod = quality & lighting::Q_SHADOW_LOD != 0;
         let globals = Globals {
             viewproj: vp.to_cols_array_2d(),
@@ -1015,18 +1042,30 @@ impl Renderer {
             qp: [lighting::SOFT_SHADOW_TEXELS, lighting::SKY_GAIN, self.anim_time.get(), 0.0],
         };
         // Una paleta por instancia: todas las entradas = matriz de modelo (3x4 fila-mayor).
-        let pals: Vec<Option<(wgpu::Buffer, wgpu::BindGroup)>> = insts
-            .iter()
-            .map(|i| {
-                if !i.model.draws.iter().any(|d| d.skinned) {
-                    return None;
-                }
-                let c = i.xf?.to_cols_array_2d();
+        // Un único buffer para todas las paletas (subida única por fotograma); cada instancia enlaza su tramo (12288 B, múltiplo de 256).
+        let pal_stride = (MAX_PALETTE * 48) as u64;
+        let mut pal_data: Vec<f32> = Vec::new();
+        let mut pal_slot: Vec<Option<u64>> = Vec::with_capacity(insts.len());
+        for i in insts {
+            let m = (i.model.draws.iter().any(|d| d.skinned)).then_some(i.xf).flatten().map(|x| {
+                let c = x.to_cols_array_2d();
                 let m: Mat3x4 = std::array::from_fn(|k| c[k % 4][k / 4]);
-                let data: Vec<f32> = (0..MAX_PALETTE).flat_map(|_| m).collect();
-                let buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::UNIFORM });
-                let bg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.pal_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }] });
-                Some((buf, bg))
+                m
+            });
+            pal_slot.push(m.map(|m| {
+                let off = pal_data.len() as u64 * 4;
+                pal_data.extend((0..MAX_PALETTE).flat_map(|_| m));
+                off
+            }));
+        }
+        let pal_shared = (!pal_data.is_empty()).then(|| d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("paletas"), contents: bytemuck::cast_slice(&pal_data), usage: wgpu::BufferUsages::UNIFORM }));
+        let pals: Vec<Option<((), wgpu::BindGroup)>> = pal_slot
+            .iter()
+            .map(|o| {
+                let off = (*o)?;
+                let buf = pal_shared.as_ref()?;
+                let bg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.pal_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buf, offset: off, size: wgpu::BufferSize::new(pal_stride) }) }] });
+                Some(((), bg))
             })
             .collect();
         let mut order: Vec<usize> = (0..insts.len()).collect();
@@ -1036,16 +1075,22 @@ impl Renderer {
         let gbg = make_gbg(&gbuf, &self.white);
         // Mapa de sombras (array de cascadas) y su bind group (el mudo cuando la etapa está apagada).
         let shadow_tex = shadows.then(|| {
-            d.create_texture(&wgpu::TextureDescriptor {
-                label: Some("cascadas"),
-                size: wgpu::Extent3d { width: lighting::SHADOW_RES, height: lighting::SHADOW_RES, depth_or_array_layers: lighting::CASCADES as u32 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
+            let mut c = self.shadow_cache.borrow_mut();
+            let mk = |label| {
+                d.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: lighting::SHADOW_RES, height: lighting::SHADOW_RES, depth_or_array_layers: lighting::CASCADES as u32 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: DEPTH_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            };
+            c.get_or_insert_with(|| ShadowCache { tex: mk("cascadas"), stat: mk("cascadas_estaticas"), key: [None; lighting::CASCADES], age: [0; lighting::CASCADES] })
+            .tex
+            .clone()
         });
         let shadow_view = shadow_tex.as_ref().map(|t| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() }));
         let sbg = d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1059,7 +1104,7 @@ impl Renderer {
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let tdesc = |format, sc, usage| wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: sc, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] };
         let msaa = d.create_texture(&tdesc(scene_format, MSAA, wgpu::TextureUsages::RENDER_ATTACHMENT)).create_view(&Default::default());
-        let depth_tex = d.create_texture(&tdesc(DEPTH_FORMAT, MSAA, if ao_on { wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::RENDER_ATTACHMENT }));
+        let depth_tex = d.create_texture(&tdesc(DEPTH_FORMAT, MSAA, if keep_depth { wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::RENDER_ATTACHMENT }));
         let depth = depth_tex.create_view(&Default::default());
         let resolve = d.create_texture(&tdesc(COLOR_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING));
         // camino HDR: la escena se resuelve en `Rgba16Float` y el postproceso escribe en `resolve`
@@ -1103,11 +1148,17 @@ impl Renderer {
                 v
             })
             .collect();
-        let mut shadow_first = [0u32; lighting::CASCADES];
+        // instancias dinamicas (huesos propios o mallas con piel) aparte: las estaticas se cachean entre fotogramas
+        let is_dyn = |ii: usize| insts[ii].xf.is_none() || insts[ii].model.draws.iter().any(|d| d.skinned);
+        let shadow_stat: Vec<Vec<usize>> = shadow_vis.iter().map(|v| v.iter().copied().filter(|&ii| !is_dyn(ii)).collect()).collect();
+        let shadow_dyn: Vec<Vec<usize>> = shadow_vis.iter().map(|v| v.iter().copied().filter(|&ii| is_dyn(ii)).collect()).collect();
+        let mut shadow_first = [[0u32; lighting::CASCADES]; 2];
         for c in 0..lighting::CASCADES {
-            shadow_first[c] = (idata.len() / 12) as u32;
-            for &ii in &shadow_vis[c] {
-                slot(&mut idata, ii);
+            for (k, list) in [&shadow_stat, &shadow_dyn].into_iter().enumerate() {
+                shadow_first[k][c] = (idata.len() / 12) as u32;
+                for &ii in &list[c] {
+                    slot(&mut idata, ii);
+                }
             }
         }
         let main_first = (idata.len() / 12) as u32;
@@ -1124,40 +1175,69 @@ impl Renderer {
         let ibuf_inst = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("instancias"), contents: bytemuck::cast_slice(&idata), usage: wgpu::BufferUsages::VERTEX });
         // --- pasadas de sombra: una por cascada, con globals propios (viewproj = matriz de la luz)
         if let Some(t) = &shadow_tex {
+            let stat_tex = self.shadow_cache.borrow().as_ref().unwrap().stat.clone();
             for c in 0..lighting::CASCADES {
+                // Cache: las instancias estaticas de la cascada se dibujan solo cuando cambia su matriz o su contenido
+                // (con viento, Q_FOLIAGE, cada 16 fotogramas); cada fotograma se copian y se les suman las dinamicas.
+                let key = shadow_key(&casc_vp[c], &shadow_stat[c], insts, quality, shadow_lod);
+                let wind = quality & lighting::Q_FOLIAGE != 0;
+                let stale = {
+                    let mut sc = self.shadow_cache.borrow_mut();
+                    let sc = sc.as_mut().unwrap();
+                    let fresh = sc.key[c] == Some(key) && !(wind && sc.age[c] >= 16);
+                    if fresh {
+                        sc.age[c] += 1;
+                    } else {
+                        sc.key[c] = Some(key);
+                        sc.age[c] = 0;
+                    }
+                    !fresh
+                };
                 let mut gl = globals;
                 gl.viewproj = casc_vp[c].to_cols_array_2d();
                 let buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&gl), usage: wgpu::BufferUsages::UNIFORM });
                 let bg = make_gbg(&buf, &self.white);
-                let view = t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: c as u32, array_layer_count: Some(1), ..Default::default() });
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("cascada"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &view,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
-                pass.set_bind_group(0, &bg, &[]);
-                for list in [false, true] {
-                    pass.set_pipeline(&self.shadow_pipelines[list as usize]);
-                    pass.set_vertex_buffer(2, ibuf_inst.slice(..));
-                    let vis = &shadow_vis[c];
-                    let mut off = 0u32;
-                    for run in vis.chunk_by(|&a, &b| std::ptr::eq(insts[a].model, insts[b].model)) {
-                        let model = insts[run[0]].model;
-                        let lodc = if shadow_lod && reps[&(model as *const Model)] >= 16 { c } else { 0 };
-                        let first = shadow_first[c] + off;
-                        off += run.len() as u32;
-                        for dm in model.draws.iter().filter(|x| x.casts_shadow && x.list == list) {
-                            pass.set_bind_group(1, &dm.mat_bg, &[]);
-                            pass.set_vertex_buffer(0, dm.vb.slice(..));
-                            pass.set_vertex_buffer(1, dm.tb.slice(..));
-                            draw_run(&mut pass, dm, list, lodc, run, first, &pals, &|ii, lo, hi| !box_outside(&casc_vp[c], insts[ii].xf.as_ref(), lo, hi, false));
+                let layer = |tx: &wgpu::Texture| tx.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: c as u32, array_layer_count: Some(1), ..Default::default() });
+                let draw = |enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: bool, vis: &[usize], first_base: u32| {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("cascada"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view,
+                            depth_ops: Some(wgpu::Operations { load: if load { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) }, store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_bind_group(0, &bg, &[]);
+                    for list in [false, true] {
+                        pass.set_pipeline(&self.shadow_pipelines[list as usize]);
+                        pass.set_vertex_buffer(2, ibuf_inst.slice(..));
+                        let mut off = 0u32;
+                        for run in vis.chunk_by(|&a, &b| std::ptr::eq(insts[a].model, insts[b].model)) {
+                            let model = insts[run[0]].model;
+                            let lodc = if shadow_lod && reps[&(model as *const Model)] >= 16 { c } else { 0 };
+                            let first = first_base + off;
+                            off += run.len() as u32;
+                            for dm in model.draws.iter().filter(|x| x.casts_shadow && x.list == list) {
+                                pass.set_bind_group(1, &dm.mat_bg, &[]);
+                                pass.set_vertex_buffer(0, dm.vb.slice(..));
+                                pass.set_vertex_buffer(1, dm.tb.slice(..));
+                                draw_run(&mut pass, dm, list, lodc, run, first, &pals, &|ii, lo, hi| !box_outside(&casc_vp[c], insts[ii].xf.as_ref(), lo, hi, false));
+                            }
                         }
                     }
+                };
+                if stale {
+                    draw(&mut enc, &layer(&stat_tex), false, &shadow_stat[c], shadow_first[0][c]);
+                }
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &stat_tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: c as u32 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo { texture: t, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: c as u32 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: lighting::SHADOW_RES, height: lighting::SHADOW_RES, depth_or_array_layers: 1 },
+                );
+                if !shadow_dyn[c].is_empty() {
+                    draw(&mut enc, &layer(t), true, &shadow_dyn[c], shadow_first[1][c]);
                 }
             }
         }
@@ -1215,7 +1295,7 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
-                    depth_ops: Some(wgpu::Operations { load: if split { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) }, store: if ao_on && !split { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
+                    depth_ops: Some(wgpu::Operations { load: if split { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) }, store: if keep_depth && !split { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
                     stencil_ops: None,
                 }),
                 ..Default::default()
@@ -1285,7 +1365,28 @@ impl Renderer {
         }
         if hdr_resolve.is_some() {
             let out = resolve.create_view(&Default::default());
-            self.bloom.encode(d, &mut enc, &rview, &self.black, &out, &ex.post, st.tonemap, None, (w, h));
+            let mut fx_tex: Option<wgpu::Texture> = None;
+            let mut cur_view: Option<wgpu::TextureView> = None;
+            let fxp = |vp: Mat4, prev_vp: Mat4, valid: bool| fx::FxParams { vp, prev_vp, eye: cam.eye, size: (w, h), time: self.anim_time.get(), history_valid: valid, ssr_strength: 1.0 };
+            if ssr_on {
+                let t = self.fx.encode_ssr(d, &mut enc, &rview, &depth, &fxp(vp, vp_clean, false));
+                cur_view = Some(t.create_view(&Default::default()));
+                fx_tex = Some(t);
+            }
+            if taa_on {
+                let mut hist = self.taa_hist.borrow_mut();
+                let src = cur_view.as_ref().unwrap_or(&rview);
+                let prev = hist.as_ref().filter(|s| s.size == (w, h));
+                let hv = prev.map(|s| s.tex.create_view(&Default::default()));
+                let t = self.fx.encode_taa(d, &mut enc, src, &depth, hv.as_ref().unwrap_or(src), &fxp(vp, prev.map_or(vp_clean, |s| s.prev_vp), prev.is_some()));
+                cur_view = Some(t.create_view(&Default::default()));
+                *hist = Some(fx::TaaState { tex: t.clone(), size: (w, h), prev_vp: vp_clean });
+                fx_tex = Some(t);
+            } else if quality & lighting::Q_TAA == 0 {
+                *self.taa_hist.borrow_mut() = None;
+            }
+            let _keep = fx_tex;
+            self.bloom.encode(d, &mut enc, cur_view.as_ref().unwrap_or(&rview), &self.black, &out, &ex.post, st.tonemap, None, (w, h));
         }
         if let Some(t) = timer {
             enc.write_timestamp(&t.qs, 1);
@@ -1361,7 +1462,7 @@ fn draw_mesh<'a>(pass: &mut wgpu::RenderPass<'a>, dm: &'a DrawMesh, list: bool, 
     }
 }
 
-type Pal = Option<(wgpu::Buffer, wgpu::BindGroup)>;
+type Pal = Option<((), wgpu::BindGroup)>;
 
 /// Dibuja una malla para todas las instancias de `run` (mismo modelo; sus matrices están en `first..` del buffer de instancias):
 /// un solo dibujo con instancias, salvo mallas partidas en trozos o con paleta propia, que van instancia a instancia.
@@ -1376,6 +1477,34 @@ fn draw_run<'a>(pass: &mut wgpu::RenderPass<'a>, dm: &'a DrawMesh, list: bool, l
         pass.set_bind_group(2, &dm.pal_bg, &[]);
         draw_mesh(pass, dm, list, lod, first..first + run.len() as u32, |_, _| true);
     }
+}
+
+/// Estado persistente del mapa de sombras entre fotogramas.
+struct ShadowCache {
+    tex: wgpu::Texture,
+    /// Solo las instancias estaticas de cada cascada; `tex` = copia de esto + las dinamicas (huesos) de cada fotograma.
+    stat: wgpu::Texture,
+    key: [Option<u64>; lighting::CASCADES],
+    age: [u32; lighting::CASCADES],
+}
+
+/// Huella de lo que dibuja una cascada: su matriz, la calidad y, por instancia visible, el modelo y su transformacion.
+fn shadow_key(vp: &Mat4, vis: &[usize], insts: &[Instance], quality: u32, lod: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in vp.to_cols_array() {
+        f.to_bits().hash(&mut h);
+    }
+    (quality, lod, vis.len()).hash(&mut h);
+    for &ii in vis {
+        (insts[ii].model as *const Model as usize).hash(&mut h);
+        if let Some(x) = insts[ii].xf {
+            for f in x.to_cols_array() {
+                f.to_bits().hash(&mut h);
+            }
+        }
+    }
+    h.finish()
 }
 
 /// ¿Puede la instancia dejar sombra dentro de la cascada `vp` (ortográfica)? Descarta las que quedan fuera en X o Y de la luz.

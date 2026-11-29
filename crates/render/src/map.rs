@@ -60,6 +60,22 @@ impl MapTrigger {
     }
 }
 
+/// Entidad `model` glTF con animación (`anim` del .dmap): se muestrea cada fotograma en [`MapScene::animate`].
+pub struct MapAnim {
+    pub entity: String,
+    /// Copia ligera de la escena (jerarquía, pieles y animaciones; sin mallas ni imágenes).
+    pub scene: gltf::Scene,
+    pub clip: Option<usize>,
+    pub speed: f32,
+    pub looped: bool,
+    pub root: Mat4,
+    /// Índice en `MapScene::models` de la malla 0 del archivo.
+    pub base: usize,
+    pub skinned: Vec<gltf_scene::SkinnedMesh>,
+    /// Instancias rígidas (sin piel): posición en `MapScene::instances` y nodo que la mueve.
+    pub rigid: Vec<(usize, GltfInstance)>,
+}
+
 /// Mapa cargado y subido a la GPU.
 pub struct MapScene {
     pub name: String,
@@ -70,6 +86,9 @@ pub struct MapScene {
     pub models: Vec<Model>,
     /// (índice en `models`, matriz de mundo).
     pub instances: Vec<(usize, Mat4)>,
+    /// Modelos con huesos (índice en `models`): se dibujan sin matriz de instancia (la raíz va en la paleta).
+    pub skinned_models: Vec<usize>,
+    pub anims: Vec<MapAnim>,
     pub terrain: Option<Terrain>,
     pub spawns: Vec<MapSpawn>,
     pub triggers: Vec<MapTrigger>,
@@ -78,6 +97,10 @@ pub struct MapScene {
     /// Triángulos de colisión en mundo (terreno + primitivas + modelos/colliders marcados).
     pub col_positions: Vec<[f32; 3]>,
     pub col_indices: Vec<u32>,
+    /// Modelos de colisión compartidos (espacio local): un BVH por modelo en el motor de colisión.
+    pub col_models: Vec<(Vec<[f32; 3]>, Vec<u32>)>,
+    /// Instancias de `col_models`: transformada de mundo por columnas `[columna][fila]`.
+    pub col_instances: Vec<ColInstance>,
     /// Lo que no se pudo cargar o traducir.
     pub warnings: Vec<String>,
 }
@@ -96,7 +119,27 @@ impl MapScene {
 
     /// Instancias para `Renderer::render_scene`.
     pub fn render_instances(&self) -> Vec<Instance<'_>> {
-        self.instances.iter().map(|(i, m)| Instance { model: &self.models[*i], xf: Some(*m) }).collect()
+        let rigid = self.instances.iter().map(|(i, m)| Instance { model: &self.models[*i], xf: Some(*m) });
+        rigid.chain(self.skinned_models.iter().map(|i| Instance { model: &self.models[*i], xf: None })).collect()
+    }
+
+    /// Avanza las animaciones glTF del mapa al tiempo `t` (segundos): escribe paletas y matrices de las instancias rígidas.
+    pub fn animate(&mut self, r: &Renderer, t: f32) {
+        for a in &self.anims {
+            let clip = a.clip.and_then(|c| a.scene.animations.get(c));
+            let tt = match clip {
+                Some(c) if a.looped => c.wrap_time(t * a.speed),
+                Some(c) => (t * a.speed).clamp(0.0, c.duration),
+                None => 0.0,
+            };
+            gltf_scene::pose_models(r, &a.scene, &mut self.models, a.base, &a.skinned, clip, tt, a.root);
+            if !a.rigid.is_empty() {
+                let list: Vec<GltfInstance> = a.rigid.iter().map(|(_, g)| g.clone()).collect();
+                for ((k, _), m) in a.rigid.iter().zip(gltf_scene::pose_instances(&a.scene, &list, clip, tt, a.root)) {
+                    self.instances[*k].1 = m;
+                }
+            }
+        }
     }
     /// Altura del suelo (0 si no hay terreno).
     pub fn ground(&self, x: f32, z: f32) -> f32 {
@@ -172,6 +215,26 @@ fn game_model(r: &mut Renderer, assets: &mut Assets, cache: &mut HashMap<String,
     });
     cache.insert(name.to_string(), idx);
     idx
+}
+
+/// Instancia de un modelo de colisión compartido.
+#[derive(Clone, Debug)]
+pub struct ColInstance {
+    pub model: usize,
+    pub to_world: [[f32; 4]; 4],
+    pub id: u32,
+}
+
+/// Registra (con caché por `key`) la geometría local de un glTF para colisión; None si queda vacía.
+fn col_model(models: &mut Vec<(Vec<[f32; 3]>, Vec<u32>)>, cache: &mut HashMap<String, Option<usize>>, key: String, sc: &gltf::Scene, pick: impl FnMut(&str) -> bool) -> Option<usize> {
+    *cache.entry(key).or_insert_with(|| {
+        let g = gltf_scene::world_triangles(sc, Mat4::IDENTITY, pick);
+        if g.1.is_empty() {
+            return None;
+        }
+        models.push(g);
+        Some(models.len() - 1)
+    })
 }
 
 struct Col {
@@ -268,7 +331,12 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
 
     let mut models: Vec<Model> = Vec::new();
     let mut instances: Vec<(usize, Mat4)> = Vec::new();
+    let mut skinned_models: Vec<usize> = Vec::new();
+    let mut anims: Vec<MapAnim> = Vec::new();
     let mut col = Col { pos: vec![], idx: vec![] };
+    let mut col_models: Vec<(Vec<[f32; 3]>, Vec<u32>)> = Vec::new();
+    let mut col_cache: HashMap<String, Option<usize>> = HashMap::new();
+    let mut col_instances: Vec<ColInstance> = Vec::new();
     let ground = |x: f32, z: f32| terrain.as_ref().map_or(0.0, |t| t.height(x, z));
 
     if let Some(t) = &terrain {
@@ -315,7 +383,11 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
                     }
                 } else {
                     let full = base_dir.join(path);
-                    let key = full.to_string_lossy().to_string();
+                    let mut key = full.to_string_lossy().to_string();
+                    if e.anim.is_some() {
+                        // las entidades animadas no comparten modelo: cada una lleva su paleta
+                        key = format!("{key}#anim#{}", e.name);
+                    }
                     let ent = gltf_cache.entry(key).or_insert_with(|| match gltf::Gltf::load(&full) {
                         Ok(sc) => {
                             let gmod = r.load_gltf(&sc, GltfOptions::default());
@@ -329,13 +401,37 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
                         }
                     });
                     let Some((base, insts, sc)) = ent else { continue };
+                    let mut rigid = Vec::new();
                     for gi in insts.iter() {
-                        instances.push((*base + gi.mesh, m * gi.xf));
+                        if gi.skin.is_some() && e.anim.is_some() {
+                            skinned_models.push(*base + gi.mesh);
+                        } else {
+                            if e.anim.is_some() {
+                                rigid.push((instances.len(), gi.clone()));
+                            }
+                            instances.push((*base + gi.mesh, m * gi.xf));
+                        }
                     }
-                    match collide {
-                        Some("none") => {}
-                        Some("mesh") => col.add(gltf_scene::world_triangles(sc, m, |_| true)),
-                        _ => col.add(gltf_scene::world_triangles(sc, m, gltf_scene::is_collision_name)),
+                    if let Some(an) = &e.anim {
+                        let clip = match an.clip.as_str() {
+                            "*" => (!sc.animations.is_empty()).then_some(0),
+                            c => sc.animations.iter().position(|x| x.name == c).or_else(|| c.parse::<usize>().ok().filter(|&i| i < sc.animations.len())),
+                        };
+                        if clip.is_none() {
+                            warnings.push(format!("{}: animación '{}' no existe en {}", e.name, an.clip, full.display()));
+                        }
+                        let skinned: Vec<gltf_scene::SkinnedMesh> = insts.iter().filter_map(|g| g.skin.map(|s| gltf_scene::SkinnedMesh { mesh: g.mesh, skin: s, bind_aabb: models[*base + g.mesh].caster_aabb })).collect();
+                        let lite = gltf::Scene { nodes: sc.nodes.clone(), roots: sc.roots.clone(), skins: sc.skins.clone(), animations: sc.animations.clone(), matrices_transposed: sc.matrices_transposed, ..Default::default() };
+                        anims.push(MapAnim { entity: e.name.clone(), scene: lite, clip, speed: an.speed, looped: an.looped, root: m, base: *base, skinned, rigid });
+                    }
+                    let shared = match collide {
+                        Some("none") => None,
+                        Some("mesh") => col_model(&mut col_models, &mut col_cache, format!("{}|mesh", full.display()), sc, |_| true),
+                        _ => col_model(&mut col_models, &mut col_cache, format!("{}|col", full.display()), sc, gltf_scene::is_collision_name),
+                    };
+                    if let Some(model) = shared {
+                        let id = col_instances.len() as u32;
+                        col_instances.push(ColInstance { model, to_world: m.to_cols_array_2d(), id });
                     }
                     for n in sc.nodes.iter().filter(|n| n.name.starts_with("Spawn_")) {
                         let nm = m * Mat4::from_cols_array_2d(&n.world);
@@ -450,7 +546,12 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
                     Shape::Box(h) => col.add(box_triangles(g3(*h), m)),
                     Shape::Sphere(rad) => col.add(sphere_triangles(*rad, m)),
                     Shape::Mesh(p) => match gltf::Gltf::load(base_dir.join(p)) {
-                        Ok(sc) => col.add(gltf_scene::world_triangles(&sc, m, |_| true)),
+                        Ok(sc) => {
+                            if let Some(model) = col_model(&mut col_models, &mut col_cache, format!("{}|mesh", base_dir.join(p).display()), &sc, |_| true) {
+                                let id = col_instances.len() as u32;
+                                col_instances.push(ColInstance { model, to_world: m.to_cols_array_2d(), id });
+                            }
+                        }
                         Err(err) => warnings.push(format!("{}: collider mesh {p}: {err}", e.name)),
                     },
                 }
@@ -462,7 +563,9 @@ pub fn load_map(r: &mut Renderer, assets: &mut Assets, w: &World, base_dir: &Pat
     if w.env.look.is_some() && w.env.look_quality != 0 {
         look_args.extend(["--quality".into(), w.env.look_quality.to_string()]);
     }
-    MapScene { name: w.name.clone(), look_args, env, camera, models, instances, terrain, spawns, triggers, lights, col_positions: col.pos, col_indices: col.idx, warnings }
+    let mut ms = MapScene { name: w.name.clone(), look_args, env, camera, models, instances, skinned_models, anims, terrain, spawns, triggers, lights, col_positions: col.pos, col_indices: col.idx, col_models, col_instances, warnings };
+    ms.animate(r, 0.0);
+    ms
 }
 
 #[cfg(test)]
